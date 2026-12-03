@@ -1031,10 +1031,12 @@ class TestRenderMeteogram:
         # fonts.precip.weight="regular" drops the bold weight the
         # precipitation amount labels render with by default, while
         # the labels themselves still draw.
-        default_svg = render_widget_svg(self._widget(), self._config())
+        # A 12-hour window doubles the bar width, so the label fits
+        # inside its bar regardless of the platform's glyph metrics.
+        default_svg = render_widget_svg(self._widget(hours=12), self._config())
         assert 'font-weight="bold"' in default_svg
         regular_svg = render_widget_svg(
-            self._widget(fonts={"precip": {"weight": "regular"}}),
+            self._widget(hours=12, fonts={"precip": {"weight": "regular"}}),
             self._config(),
         )
         assert 'font-weight="bold"' not in regular_svg
