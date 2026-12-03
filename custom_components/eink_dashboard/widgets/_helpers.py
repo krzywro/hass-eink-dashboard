@@ -33,13 +33,25 @@ import zoneinfo
 from dataclasses import dataclass
 from dataclasses import fields as dc_fields
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import markupsafe
 
     from ..render import WidgetMetrics
+    from ..widget_config import (
+        DecimalsFields,
+        EntityFields,
+        EntityInfoWidget,
+        IconFields,
+        InvertFields,
+        ListFields,
+        WidgetBase,
+    )
 
+from ..conditions import check_conditions
 from ..const import (
     COLOR_BLACK,
     COLOR_GRAY,
@@ -50,7 +62,7 @@ from ..const import (
     DEFAULT_DIVIDER_W,
     DEFAULT_ROW_H,
     DisplayConfig,
-    Widget,
+    FontWeight,
     color_to_hex,
 )
 from ..svg_render import _mdi_svg_filter
@@ -91,6 +103,23 @@ def _title_layout(
     font_sz = max(10, round(svg_h * 0.14))
     advance = round(font_sz * 1.4)
     return font_sz, advance, svg_h - advance
+
+
+def _missing_entity_context(w: int, h: int) -> dict[str, object]:
+    """Return the blank-canvas context for a widget with no entity.
+
+    Entity-based templates wrap their content in ``{% if has_entity %}``
+    so this context renders an empty, correctly sized SVG.
+
+    Args:
+        w: Widget width in pixels.
+        h: Widget height in pixels.
+
+    Returns:
+        Dict with ``w``, ``h``, ``has_entity=False``, and the
+        ``_color_context()`` hex variables.
+    """
+    return {"w": w, "h": h, "has_entity": False, **_color_context()}
 
 
 def _metrics_context(m: WidgetMetrics) -> dict[str, object]:
@@ -134,6 +163,54 @@ def _color_context() -> dict[str, str]:
         "hex_text_gray": color_to_hex(COLOR_TEXT_GRAY),
         "hex_light_gray": color_to_hex(COLOR_LIGHT_GRAY),
     }
+
+
+_HEX_BLACK = color_to_hex(COLOR_BLACK)
+
+
+@dataclass(frozen=True, slots=True)
+class CardRow:
+    """Per-row data for one ``card_row`` macro call in a list widget.
+
+    Mirrors the row-specific parameters of ``card_row`` in
+    ``_macros.svg.j2``; shared geometry (row height, insets, fonts)
+    stays in the widget-level context.  Serialise with
+    ``_row_context()`` before placing it in a template's ``rows``.
+
+    Attributes:
+        y: Top edge of the row in absolute SVG coordinates.
+        primary: Main label text.
+        icon_fill: Hex fill color of a solid icon circle.
+        secondary: Sub-label below ``primary``; empty for a
+            single-line row.
+        value: Right-aligned value text; empty omits it.
+        icon_svg: Pre-built icon SVG string; empty falls back to
+            ``letter``.
+        icon_outline: Draw a white circle with a black stroke
+            instead of a solid ``icon_fill`` circle.
+        icon_no_circle: Hide the circle and draw only the glyph.
+        letter: Fallback glyph drawn in the circle when
+            ``icon_svg`` is empty.
+        secondary_fill: Hex color of the secondary text.
+        value_fill: Hex color of the value text.
+    """
+
+    y: int
+    primary: str
+    icon_fill: str
+    secondary: str = ""
+    value: str = ""
+    icon_svg: str = ""
+    icon_outline: bool = False
+    icon_no_circle: bool = False
+    letter: str = ""
+    secondary_fill: str = _HEX_BLACK
+    value_fill: str = _HEX_BLACK
+
+
+def _row_context(row: CardRow) -> dict[str, object]:
+    """Return ``row`` as a dict for a template's ``rows`` list."""
+    return {f.name: getattr(row, f.name) for f in dc_fields(row)}
 
 
 def _resolve_tz(config: DisplayConfig) -> datetime.tzinfo:
@@ -281,7 +358,7 @@ _DEVICE_CLASS_DEFAULT_PRECISION: dict[str, int] = {"humidity": 0}
 
 
 def _resolve_precision(
-    widget: Widget,
+    widget: DecimalsFields,
     state: dict[str, Any] | None,
 ) -> int | None:
     """Resolve the decimal precision to display for a widget's value.
@@ -329,7 +406,7 @@ def _resolve_precision(
 
 def _format_value_unit(
     state_val: str,
-    attrs: dict[str, Any],
+    attrs: Mapping[str, Any],
     config: DisplayConfig,
     precision: int | None,
     attribute: str | None,
@@ -448,7 +525,7 @@ def _resolve_icon_style(
 
 def _resolve_icon_svg(
     icon_override: str | None,
-    attrs: dict[str, object],
+    attrs: Mapping[str, object],
     state_val: str,
     domain: str,
     size: int,
@@ -525,7 +602,181 @@ def _resolve_icon_svg(
     return icon_svg, letter
 
 
-def _widget_dim(widget: Widget, key: str, fallback: int) -> int:
+def _icon_stroke_width(border: int, display_levels: int) -> int:
+    """Return the icon circle outline width for a display.
+
+    The outline is widened threefold on 2-level displays: a thin
+    stroke would otherwise be anti-aliased to gray and dithered
+    into a broken dot pattern.
+
+    Args:
+        border: Base border width in pixels (WidgetMetrics.border).
+        display_levels: Display grayscale depth.
+
+    Returns:
+        Stroke width in pixels.
+    """
+    return border * 3 if display_levels <= 2 else border
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedEntity:
+    """The HA entity a single-entity widget displays.
+
+    Attributes:
+        entity_id: Full entity ID, e.g. ``"sensor.temp"``.
+        attrs: The state's ``attributes`` dict.
+        domain: Entity domain, e.g. ``"sensor"``.
+        state_val: Raw state string, e.g. ``"21.5"`` or ``"on"``.
+        name: Display name: the widget's ``name`` override, else the
+            entity's ``friendly_name``, else ``entity_id``.  A
+            blank or whitespace-only override is treated as unset.
+        precision: Decimal places to show, or ``None`` for the
+            default rule (see ``_resolve_precision``).
+    """
+
+    entity_id: str
+    attrs: Mapping[str, Any]
+    domain: str
+    state_val: str
+    name: str
+    precision: int | None
+
+
+def _resolve_entity(
+    widget: EntityFields, config: DisplayConfig
+) -> ResolvedEntity | None:
+    """Look up the widget's ``entity`` in the display states.
+
+    Args:
+        widget: Widget config dict; reads ``entity``, ``name`` and
+            ``decimals``.
+        config: Display config; reads ``states``.
+
+    Returns:
+        The resolved entity, or ``None`` when ``entity`` is unset or
+        absent from ``states`` (callers then return
+        ``_missing_entity_context()``).
+    """
+    entity_id = str(widget.get("entity") or "")
+    state = config.get("states", {}).get(entity_id) if entity_id else None
+    if state is None:
+        return None
+    attrs = state.get("attributes", {})
+    # A blank or whitespace-only override is "use the friendly
+    # name" — editors that bind ``name`` to a text field send ""
+    # for a cleared field rather than omitting the key.
+    raw_name = widget.get("name")
+    name_override = (
+        raw_name.strip() or None if isinstance(raw_name, str) else raw_name
+    )
+    return ResolvedEntity(
+        entity_id=entity_id,
+        attrs=attrs,
+        domain=entity_id.split(".")[0],
+        state_val=state.get("state", ""),
+        name=(
+            str(name_override)
+            if name_override is not None
+            else attrs.get("friendly_name", entity_id)
+        ),
+        precision=_resolve_precision(widget, state),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class EntityIcon:
+    """Resolved icon glyph and circle style for an entity widget.
+
+    Attributes:
+        svg: Inline SVG of the glyph; empty when hidden or when no
+            icon resolves.
+        letter: Uppercase fallback letter drawn when ``svg`` is
+            empty; empty when hidden or when an icon resolved.
+        outline: Draw the circle as an outline.
+        no_circle: Draw the bare glyph without a circle.
+    """
+
+    svg: markupsafe.Markup | str
+    letter: str
+    outline: bool
+    no_circle: bool
+
+
+def _resolve_entity_icon(
+    widget: IconFields,
+    entity: ResolvedEntity,
+    icon_inner: int,
+    display_levels: int,
+    *,
+    invert: bool = False,
+) -> EntityIcon:
+    """Resolve the icon of a single-entity widget.
+
+    Applies the widget's ``hide_icon``, ``icon`` and ``icon_style``
+    keys on top of ``_resolve_icon_svg`` and ``_resolve_icon_style``.
+
+    Args:
+        widget: Widget config dict.
+        entity: The entity the icon represents.
+        icon_inner: Glyph size in pixels.
+        display_levels: Display grayscale depth.
+        invert: The widget renders inverted (see
+            ``_resolve_invert``).  Forces the flat, no-circle style
+            so the glyph draws cleanly on the black background.
+
+    Returns:
+        The glyph and circle style flags for the template.
+    """
+    if widget.get("hide_icon", False):
+        return EntityIcon(svg="", letter="", outline=False, no_circle=True)
+    svg, letter = _resolve_icon_svg(
+        widget.get("icon"),
+        entity.attrs,
+        entity.state_val,
+        entity.domain,
+        icon_inner,
+        entity.entity_id,
+    )
+    if invert:
+        return EntityIcon(
+            svg=svg, letter=letter, outline=False, no_circle=True
+        )
+    outline, no_circle = _resolve_icon_style(
+        widget.get("icon_style"), entity.state_val, display_levels
+    )
+    return EntityIcon(
+        svg=svg, letter=letter, outline=outline, no_circle=no_circle
+    )
+
+
+def _resolve_invert(widget: InvertFields, states: dict[str, Any]) -> bool:
+    """Return whether the widget's ``invert_condition`` is met.
+
+    The inverted rendering (solid black card, white text/icon) is an
+    e-ink "needs attention" signal.  It uses the same condition
+    format and evaluator as ``visibility``.
+
+    Args:
+        widget: Widget config dict; reads ``invert_condition``.
+        states: HA entity ID to state dict mapping.
+
+    Returns:
+        ``True`` when ``invert_condition`` is non-empty and all its
+        conditions are met.
+    """
+    invert_condition = widget.get("invert_condition")
+    # check_conditions([]) returns True, so an absent or empty
+    # invert_condition must be rejected first — it must never invert
+    # the widget.
+    return bool(invert_condition) and check_conditions(
+        invert_condition, states
+    )
+
+
+def _widget_dim(
+    widget: WidgetBase, key: Literal["w", "h"], fallback: int
+) -> int:
     """Return a widget dimension, clamped to >= 1.
 
     Uses the explicit ``widget[key]`` value when present,
@@ -544,7 +795,7 @@ def _widget_dim(widget: Widget, key: str, fallback: int) -> int:
     return max(1, widget.get(key, fallback))
 
 
-def _max_row_height(widget: Widget, config: DisplayConfig) -> int:
+def _max_row_height(widget: ListFields, config: DisplayConfig) -> int:
     """Return the maximum list row height for a widget.
 
     Reads the widget's ``row_height`` (pixels), falling back to the
@@ -584,7 +835,7 @@ def _list_row_height(
     return max(1, min(max_row_h, content_h // max(1, num_rows)))
 
 
-def _divider_stroke_width(widget: Widget) -> int:
+def _divider_stroke_width(widget: ListFields) -> int:
     """Return the stroke width of the dividers between list rows.
 
     Uses the widget's ``divider_width`` as a fixed pixel width on
@@ -659,23 +910,29 @@ class EntityTextGeometry:
 
     Attributes:
         name_font_sz: Font size for the entity name label.
+        name_weight: Resolved font weight for the name label.
         name_x: X coordinate for the name text anchor.
         name_y: Y coordinate for the name text anchor.
         value_font_sz: Font size for the state value.
+        value_weight: Resolved font weight for the state value.
         value_x: X coordinate for the value text anchor.
         value_y: Y coordinate for the value text anchor.
         unit_font_sz: Font size for the unit label.
+        unit_weight: Resolved font weight for the unit label.
         unit_x: X coordinate for the unit text anchor.
         unit_y: Y coordinate for the unit text anchor.
     """
 
     name_font_sz: int
+    name_weight: FontWeight
     name_x: int
     name_y: int
     value_font_sz: int
+    value_weight: FontWeight
     value_x: int
     value_y: int
     unit_font_sz: int
+    unit_weight: FontWeight
     unit_x: int
     unit_y: int
 
@@ -690,7 +947,8 @@ def _entity_text_geometry(
     *,
     value_text: str,
     unit_text: str,
-    value_bold: bool,
+    widget: WidgetBase | None = None,
+    scale: float = 1.0,
 ) -> EntityTextGeometry:
     """Compute name/value/unit font sizes and positions.
 
@@ -712,47 +970,70 @@ def _entity_text_geometry(
         unit_text: Rendered unit string. Empty string means no
             unit is shown, and ``unit_x`` falls back to
             ``value_x``.
-        value_bold: Whether the value is rendered in bold, which
-            changes the font used for measuring ``value_text``.
+        widget: Widget config dict, forwarded to ``resolve_font`` so
+            per-role ``fonts`` overrides apply. ``None`` disables
+            overrides (used by callers that only need defaults).
+        scale: Display-level ``font_scale`` multiplier applied to
+            derived sizes that have no explicit override.
 
     Returns:
-        ``EntityTextGeometry`` with font sizes and positions for
-        the name, value, and unit text elements.
+        ``EntityTextGeometry`` with font sizes, weights, and
+        positions for the name, value, and unit text elements.
     """
-    from ..render import _load_font
+    from ..render import _load_role_font, resolve_font
 
-    name_font_sz = max(10, round(header_h * 0.32))
+    source: WidgetBase = widget if widget is not None else {}
+    name_font_sz, name_weight = resolve_font(
+        source,
+        "name",
+        max(10, round(header_h * 0.32)),
+        FontWeight.MEDIUM,
+        scale=scale,
+    )
     name_x = x_off + lpad
     name_y = header_h // 2
 
-    value_font_sz = max(10, round(section_h * 0.38))
+    value_font_sz, value_weight = resolve_font(
+        source,
+        "value",
+        max(10, round(section_h * 0.38)),
+        FontWeight.REGULAR,
+        scale=scale,
+    )
     value_x = x_off + lpad
     value_y = header_h + round(info_h * 0.65)
 
-    unit_font_sz = m.font_secondary
+    unit_font_sz, unit_weight = resolve_font(
+        source,
+        "unit",
+        m.font_secondary,
+        FontWeight.REGULAR,
+        scale=scale,
+    )
     unit_x = value_x
     if unit_text:
-        value_font = _load_font(
-            value_font_sz, medium=not value_bold, bold=value_bold
-        )
+        value_font = _load_role_font(value_font_sz, value_weight)
         text_w = round(value_font.getlength(value_text))
         unit_x = value_x + text_w + m.inner_gap // 2
 
     return EntityTextGeometry(
         name_font_sz=name_font_sz,
+        name_weight=name_weight,
         name_x=name_x,
         name_y=name_y,
         value_font_sz=value_font_sz,
+        value_weight=value_weight,
         value_x=value_x,
         value_y=value_y,
         unit_font_sz=unit_font_sz,
+        unit_weight=unit_weight,
         unit_x=unit_x,
         unit_y=value_y,
     )
 
 
 def _entity_info_context(
-    widget: Widget,
+    widget: EntityInfoWidget,
     config: DisplayConfig,
     section_h: int,
     svg_w: int,
@@ -771,7 +1052,7 @@ def _entity_info_context(
         widget: Widget config dict.  Recognised keys: ``entity``,
             ``name``, ``icon``, ``unit``, ``hide_icon``,
             ``hide_name``, ``icon_style``, ``card_style``,
-            ``bold_value``, ``decimals``.
+            ``fonts``, ``decimals``.
         config: Display config with ``states`` and
             ``display_levels``.
         section_h: Height of the entity info section in pixels.
@@ -788,22 +1069,15 @@ def _entity_info_context(
         section value/unit, card style, metrics, and colors.
         Returns ``None`` when the entity is missing from states.
     """
-    from ..render import _compute_metrics
+    from ..render import _compute_metrics, _font_weight_svg
 
-    entity_id: str = widget.get("entity", "")
-    name_override = widget.get("name")
-    icon_override = widget.get("icon")
     unit_override = widget.get("unit")
-    hide_icon: bool = widget.get("hide_icon", False)
     hide_name: bool = widget.get("hide_name", False)
-    icon_style = widget.get("icon_style")
     card_style = widget.get("card_style", DEFAULT_CARD_STYLE)
-    value_bold: bool = widget.get("bold_value", False)
-    states = config.get("states", {})
     display_levels = config.get("display_levels", 16)
 
-    state = states.get(entity_id) if entity_id else None
-    if state is None:
+    entity = _resolve_entity(widget, config)
+    if entity is None:
         return None
 
     colors = _color_context()
@@ -825,46 +1099,23 @@ def _entity_info_context(
     lpad = m.padding if x_off == 0 else 0
     rpad = m.padding if r_inset == 0 else 0
 
-    attrs = state.get("attributes", {})
-    domain = entity_id.split(".")[0]
-    state_val: str = state.get("state", "")
-    precision = _resolve_precision(widget, state)
-
-    name_text: str = (
-        str(name_override)
-        if name_override is not None
-        else attrs.get("friendly_name", entity_id)
-    )
-
     value_text, unit_text = _format_value_unit(
-        state_val, attrs, config, precision, attribute, unit_override
+        entity.state_val,
+        entity.attrs,
+        config,
+        entity.precision,
+        attribute,
+        unit_override,
     )
 
-    # Icon resolution: explicit override → device_class → attrs icon.
-    # Skipped entirely when hide_icon is set.
-    if hide_icon:
-        icon_svg: markupsafe.Markup | str = ""
-        letter = ""
-        icon_outline = False
-        icon_no_circle = True
-    else:
-        icon_svg, letter = _resolve_icon_svg(
-            icon_override,
-            attrs,
-            state_val,
-            domain,
-            icon_inner,
-            entity_id,
-        )
-        icon_outline, icon_no_circle = _resolve_icon_style(
-            icon_style, state_val, display_levels
-        )
-    # Widen outline stroke on 2-level displays to avoid dithering.
-    icon_stroke_w = m.border * 3 if display_levels <= 2 else m.border
+    # Sensor and Graph do not support invert_condition, so invert is
+    # deliberately not passed.
+    icon = _resolve_entity_icon(widget, entity, icon_inner, display_levels)
+    icon_stroke_w = _icon_stroke_width(m.border, display_levels)
     icon_fill = color_to_hex(COLOR_GRAY)
     icon_color = (
         colors["hex_black"]
-        if (icon_outline or icon_no_circle)
+        if (icon.outline or icon.no_circle)
         else colors["hex_white"]
     )
 
@@ -890,7 +1141,8 @@ def _entity_info_context(
         lpad,
         value_text=value_text,
         unit_text=unit_text,
-        value_bold=value_bold,
+        widget=widget,
+        scale=config.get("font_scale", 1.0),
     )
 
     return {
@@ -902,33 +1154,35 @@ def _entity_info_context(
         **_metrics_context(m),
         **colors,
         # Icon geometry.
-        "icon_svg": icon_svg,
+        "icon_svg": icon.svg,
         "icon_cx": icon_cx,
         "icon_cy": icon_cy,
         "icon_r": icon_r,
         "icon_stroke_w": icon_stroke_w,
         "icon_fill": icon_fill,
         "icon_color": icon_color,
-        "icon_outline": icon_outline,
-        "icon_no_circle": icon_no_circle,
+        "icon_outline": icon.outline,
+        "icon_no_circle": icon.no_circle,
         "icon_glyph_x": icon_glyph_x,
         "icon_glyph_y": icon_glyph_y,
-        "letter": letter,
+        "letter": icon.letter,
         "letter_font_sz": letter_font_sz,
         # Header row text.
         "hide_name": hide_name,
-        "name_text": name_text,
+        "name_text": entity.name,
         "name_x": geo.name_x,
         "name_y": geo.name_y,
         "name_font_sz": geo.name_font_sz,
+        "name_weight": _font_weight_svg(geo.name_weight),
         # Info section.
         "value_text": value_text,
         "value_x": geo.value_x,
         "value_y": geo.value_y,
         "value_font_sz": geo.value_font_sz,
-        "value_bold": value_bold,
+        "value_weight": _font_weight_svg(geo.value_weight),
         "unit_text": unit_text,
         "unit_x": geo.unit_x,
         "unit_y": geo.unit_y,
         "unit_font_sz": geo.unit_font_sz,
+        "unit_weight": _font_weight_svg(geo.unit_weight),
     }

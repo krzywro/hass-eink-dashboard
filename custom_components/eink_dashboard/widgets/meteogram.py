@@ -33,8 +33,9 @@ from ..const import (
     DEFAULT_CARD_STYLE,
     DEFAULT_ROW_H,
     PADDING,
+    DayLabelFormat,
     DisplayConfig,
-    Widget,
+    FontWeight,
     color_to_hex,
 )
 from ..svg_render import _weather_svg_filter
@@ -42,6 +43,7 @@ from ._helpers import (
     _card_insets,
     _color_context,
     _fmt,
+    _missing_entity_context,
     _resolve_tz,
     _widget_dim,
 )
@@ -55,6 +57,8 @@ from .graph import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from ..widget_config import MeteogramWidget
 
 # Hourly forecast window, in hours, clamped to this range regardless
 # of what the widget config requests.
@@ -112,7 +116,7 @@ _PRECIP_BAR_MAX_FRAC = 0.5
 
 
 def _build_meteogram_context(
-    widget: Widget,
+    widget: MeteogramWidget,
     config: DisplayConfig,
 ) -> dict[str, object]:
     """Build Jinja2 template context for the meteogram widget.
@@ -128,21 +132,44 @@ def _build_meteogram_context(
             (HA weather entity ID), ``hours`` (forecast window in
             hours, clamped to 8-120; default 24), ``show_cloud_cover``
             (bool, default ``True``), ``show_hour_grid`` (bool, default
-            ``True``), ``show_y_axis_labels`` (bool, default ``True``),
-            ``show_precipitation`` (bool,
-            default ``True``), ``show_wind`` and
-            ``show_temperature_labels`` (bool, both default ``True``),
+            ``True``), ``show_y_axis_labels`` (bool, default ``True``;
+            ``False`` also drops the label gutter),
+            ``show_precipitation`` (bool, default ``True``),
+            ``show_wind`` and ``show_temperature_labels`` (bool, both
+            default ``True``), ``day_label_format``
+            (``"weekday_month_day"`` -- the default, e.g. "Sun Oct
+            18"; ``"weekday_abbrev"`` "Sun"; ``"weekday_wide"``
+            "Sunday"; ``"month_day"`` "Oct 18"),
+            ``line_width`` (curve stroke width in
+            pixels; omitted keeps the height-derived width, an
+            explicit value is absolute), ``smoothing`` (bool,
+            default ``True``; ``False`` draws straight segments),
+            ``show_fill`` (bool, default ``False``; ``True`` fills
+            the area below the curve), ``fonts`` (per-role font
+            overrides — a
+            mapping of role name to ``{"size": int, "weight": str}``;
+            roles are ``"day"``, ``"hour"``, ``"grid"``, and
+            ``"precip"``.  An omitted ``size`` keeps the widget's
+            height-derived size scaled by the display-level
+            ``font_scale``; an explicit ``size`` is absolute.  An
+            omitted ``weight`` keeps the role's default: day, hour,
+            and grid ``"regular"``, precip ``"bold"``.  Temperature
+            and wind details follow the ``"hour"`` size),
             ``card_style``, ``x``, ``w``, ``h``.
-        config: Display config with ``width``, ``states``, and
-            ``display_levels``.
+        config: Display config with ``width``, ``states``,
+            ``display_levels``, and ``font_scale``.
 
     Returns:
         Template context dict consumed by ``meteogram.svg.j2``.
-        Returns ``{"w": ..., "h": ..., "has_entity": False,
-        **_color_context()}`` when the entity is missing from
-        states or has no usable hourly forecast.
+        Returns ``_missing_entity_context(w, h)`` when the
+        entity is missing from states or has no usable hourly
+        forecast.
     """
-    from ..render import _compute_metrics
+    from ..render import (
+        _compute_metrics,
+        _font_weight_svg,
+        resolve_font,
+    )
 
     x = widget.get("x", PADDING)
     w = _widget_dim(widget, "w", config["width"] - x)
@@ -153,19 +180,19 @@ def _build_meteogram_context(
     show_precipitation = bool(widget.get("show_precipitation", True))
     show_temperature_labels = bool(widget.get("show_temperature_labels", True))
     show_y_axis_labels = bool(widget.get("show_y_axis_labels", True))
+    day_label_format = _day_label_format(widget)
+    # Line appearance options.  Defaults preserve the widget's
+    # pre-option rendering: the stroke stays height-derived and no
+    # fill is drawn, so existing configs look unchanged.
+    line_width = _line_width(widget, h)
+    smoothing = bool(widget.get("smoothing", True))
+    show_fill = bool(widget.get("show_fill", False))
 
     entity: str = widget.get("entity", "")
     states_dict: dict[str, Any] = config.get("states", {})
 
-    blank: dict[str, object] = {
-        "w": w,
-        "h": h,
-        "has_entity": False,
-        **_color_context(),
-    }
-
     if not entity or entity not in states_dict:
-        return blank
+        return _missing_entity_context(w, h)
 
     desc: dict[str, object] = {
         "entity": entity,
@@ -175,7 +202,7 @@ def _build_meteogram_context(
     }
     points = _extract_attribute_points(desc, states_dict)
     if not points:
-        return blank
+        return _missing_entity_context(w, h)
 
     # Recover per-entry condition/cloud_coverage, which
     # _extract_attribute_points() doesn't carry (it only returns
@@ -205,7 +232,8 @@ def _build_meteogram_context(
     points = [p for p in points if p[0] <= cutoff]
 
     # x_off/r_inset reserve space for a card frame; the plot area
-    # itself uses the full remaining width, with no header row.
+    # fills the remaining width apart from the Y-axis label gutter
+    # reserved below, and has no header row.
     # Meteogram has no header row to derive a natural row height
     # from, so card frame metrics (border/radius/left_bar) use the
     # fixed DEFAULT_ROW_H reference, independent of the chart's own
@@ -229,33 +257,84 @@ def _build_meteogram_context(
     temps = [v for _, v in points]
     t_span = max((points[-1][0] - points[0][0]), 1.0)
 
-    def map_x(ts: float) -> int:
-        """Map a Unix timestamp to an X pixel coordinate."""
-        frac = (ts - points[0][0]) / t_span
-        return round(content_left + frac * content_w)
-
     day_label_h = round(h * _DAY_LABEL_H_RATIO)
     row_gap = max(1, round(h * _ROW_GAP_RATIO))
     hour_row_h = round(h * _HOUR_ROW_H_RATIO)
     icon_size = round(h * _ICON_SIZE_RATIO)
     icon_gap = round(h * _ICON_GAP_RATIO)
     icon_lane_h = round(h * _ICON_LANE_H_RATIO)
-    day_label_font_sz = max(10, round(h * _DAY_LABEL_FONT_RATIO))
-    hour_font_sz = max(9, round(h * _HOUR_FONT_RATIO))
-    grid_font_sz = max(9, round(h * _GRID_FONT_RATIO))
-    precip_font_sz = max(9, round(h * _PRECIP_LABEL_FONT_RATIO))
+    # Each text role resolves through resolve_font, so the widget's
+    # ``fonts`` overrides and the display-level ``font_scale`` can
+    # adjust size and weight while the ratios below stay the
+    # defaults.  Positions are independent of the font sizes (labels
+    # anchor to derived row heights), so a size override only grows
+    # the glyphs.
+    font_scale = config.get("font_scale", 1.0)
+    day_label_font_sz, day_weight = resolve_font(
+        widget,
+        "day",
+        max(10, round(h * _DAY_LABEL_FONT_RATIO)),
+        FontWeight.REGULAR,
+        scale=font_scale,
+    )
+    hour_font_sz, hour_weight = resolve_font(
+        widget,
+        "hour",
+        max(9, round(h * _HOUR_FONT_RATIO)),
+        FontWeight.REGULAR,
+        scale=font_scale,
+    )
+    grid_font_sz, grid_weight = resolve_font(
+        widget,
+        "grid",
+        max(9, round(h * _GRID_FONT_RATIO)),
+        FontWeight.REGULAR,
+        scale=font_scale,
+    )
+    # Precip labels render bold by default, so the measured advance
+    # widths used for collision pruning match the bold face.
+    precip_font_sz, precip_weight = resolve_font(
+        widget,
+        "precip",
+        max(9, round(h * _PRECIP_LABEL_FONT_RATIO)),
+        FontWeight.BOLD,
+        scale=font_scale,
+    )
     detail_font_sz = hour_font_sz
     detail_row_h = math.ceil(detail_font_sz * 1.3)
     wind_arrow_size = max(10, round(h * 0.065))
-    curve_stroke_w = max(2, round(h * 0.012))
-    grid_stroke_w = max(1, curve_stroke_w // 2)
+
+    y_min_raw, y_max_raw = _y_bounds(temps, None, None, None)
+    y_min = math.floor(y_min_raw / 5) * 5 - 5
+    y_max = math.ceil(y_max_raw / 5) * 5 + 5
+
+    # --- Y-axis label gutter ---
+    # Gridline values and the plot's horizontal anchor are resolved
+    # together: the widest label decides how far right the chart has
+    # to start.  Hidden labels need no gutter, so the plot then
+    # spans the full content width.
+    grid_values, plot_left, plot_w = _y_axis_layout(
+        y_min,
+        y_max,
+        grid_font_sz,
+        grid_weight,
+        content_left,
+        content_right,
+    )
+    if not show_y_axis_labels:
+        plot_left, plot_w = content_left, content_w
+
+    def map_x(ts: float) -> int:
+        """Map a Unix timestamp to an X pixel coordinate."""
+        frac = (ts - points[0][0]) / t_span
+        return round(plot_left + frac * plot_w)
 
     columns, show_wind = _forecast_columns(
         points,
         entry_by_ts,
         attrs.get("wind_speed_unit"),
         config,
-        content_left,
+        plot_left,
         content_right,
         map_x,
         icon_size,
@@ -273,10 +352,6 @@ def _build_meteogram_context(
     wind_arrow_y = hour_row_y + hour_row_h + row_gap + wind_arrow_size / 2
     wind_speed_y = wind_arrow_y + wind_arrow_size / 2 + row_gap
 
-    y_min_raw, y_max_raw = _y_bounds(temps, None, None, None)
-    y_min = math.floor(y_min_raw / 5) * 5 - 5
-    y_max = math.ceil(y_max_raw / 5) * 5 + 5
-
     scale_top = plot_top + icon_lane_h
     temperature_lane_h = (
         detail_row_h + 2 * row_gap if show_temperature_labels else 0
@@ -290,10 +365,8 @@ def _build_meteogram_context(
         return round(scale_bottom - frac * scale_h)
 
     # --- Y-axis gridlines/labels ---
-    step = 5 if (y_max - y_min) <= 30 else 10
     grid_lines: list[dict[str, object]] = []
-    grid_val = math.ceil(y_min / step) * step
-    while grid_val <= y_max:
+    for grid_val in grid_values:
         grid_y = map_y(grid_val)
         grid_lines.append(
             {
@@ -304,7 +377,6 @@ def _build_meteogram_context(
                 "label": f"{grid_val:g}°",
             }
         )
-        grid_val += step
 
     # --- Cloud-coverage band ---
     show_band = False
@@ -347,7 +419,7 @@ def _build_meteogram_context(
             map_x,
             plot_top,
             plot_bottom,
-            content_left,
+            plot_left,
             content_right,
         )
         if show_precipitation
@@ -359,8 +431,9 @@ def _build_meteogram_context(
             config,
             precip_font_sz,
             plot_top,
-            content_left,
+            plot_left,
             content_right,
+            precip_weight,
         )
 
     # --- Day boundary markers ---
@@ -369,9 +442,9 @@ def _build_meteogram_context(
     first_date = times[0].date()
     day_markers.append(
         {
-            "x": content_left,
+            "x": plot_left,
             "show_line": False,
-            "label": _day_label(first_date, language),
+            "label": _day_label(first_date, language, day_label_format),
         }
     )
     cursor = datetime.datetime.combine(
@@ -388,19 +461,19 @@ def _build_meteogram_context(
                 "show_line": True,
                 "line_y1": plot_top,
                 "line_y2": plot_bottom,
-                "label": _day_label(cursor.date(), language),
+                "label": _day_label(cursor.date(), language, day_label_format),
             }
         )
         cursor += datetime.timedelta(days=1)
     day_markers = _prune_overlapping_day_markers(
-        day_markers, day_label_font_sz, content_right
+        day_markers, day_label_font_sz, content_right, day_weight
     )
     hour_grid_lines = (
         _hour_grid_lines(
             points,
             tz,
             map_x,
-            content_left,
+            plot_left,
             content_right,
             plot_top,
             plot_bottom,
@@ -412,7 +485,13 @@ def _build_meteogram_context(
 
     # --- Temperature curve ---
     curve_pts = [(map_x(t), map_y(v)) for t, v in points]
-    curve_path = _smooth_path(curve_pts)
+    # Solid black on every display for maximum e-ink contrast; the
+    # stroke doubles on 2-level panels, matching the GRAPH widget.
+    curve_stroke_w = line_width * 2 if display_levels <= 2 else line_width
+    grid_stroke_w = max(1, line_width // 2)
+    curve_path, curve_points, fill_path, fill_points = _curve_geometry(
+        curve_pts, plot_bottom, smoothing, show_fill
+    )
 
     # --- Condition icons, floating above the curve ---
     icons: list[dict[str, object]] = []
@@ -426,12 +505,12 @@ def _build_meteogram_context(
             icon_svg = _weather_svg_filter(condition, icon_size)
         except (KeyError, FileNotFoundError):
             continue
-        # Clamp so the icon stays inside the content area at both
-        # edges (the first point maps to content_left, the last
+        # Clamp so the icon stays inside the plot area at both
+        # edges (the first point maps to plot_left, the last
         # to content_right).
         cx = map_x(ts)
         cx = max(
-            content_left + icon_size // 2,
+            plot_left + icon_size // 2,
             min(cx, content_right - icon_size // 2),
         )
         cy = map_y(temp) - icon_gap - icon_size // 2
@@ -468,12 +547,11 @@ def _build_meteogram_context(
             detail_font_sz,
             row_gap,
             plot_bottom,
-            content_left,
+            plot_left,
             content_right,
             precip_bars,
             precip_font_sz,
-            grid_lines if show_y_axis_labels else [],
-            grid_font_sz,
+            precip_weight,
         )
         if show_temperature_labels
         else []
@@ -489,13 +567,18 @@ def _build_meteogram_context(
         "m_radius": m.radius,
         **_color_context(),
         "curve_path": curve_path,
+        "curve_points": curve_points,
         "curve_stroke_w": curve_stroke_w,
+        "fill_path": fill_path,
+        "fill_points": fill_points,
         "grid_lines": grid_lines,
         "show_y_axis_labels": show_y_axis_labels,
         "grid_font_sz": grid_font_sz,
+        "grid_font_weight": _font_weight_svg(grid_weight),
         "grid_stroke_w": grid_stroke_w,
         "content_left": content_left,
         "content_right": content_right,
+        "plot_left": plot_left,
         "show_cloud_band": show_band,
         "cloud_band_path": cloud_band_path,
         "cloud_pattern": display_levels == 4,
@@ -510,8 +593,10 @@ def _build_meteogram_context(
         "show_precip": bool(precip_bars),
         "precip_bars": precip_bars,
         "precip_font_sz": precip_font_sz,
+        "precip_font_weight": _font_weight_svg(precip_weight),
         "day_markers": day_markers,
         "day_label_font_sz": day_label_font_sz,
+        "day_label_font_weight": _font_weight_svg(day_weight),
         "day_label_y": m.border,
         "icons": icons,
         "hour_ticks": hour_ticks,
@@ -524,6 +609,7 @@ def _build_meteogram_context(
         "wind_arrow_y": wind_arrow_y,
         "wind_arrow_scale": wind_arrow_size / 20,
         "wind_speed_y": wind_speed_y,
+        "hour_font_weight": _font_weight_svg(hour_weight),
     }
 
 
@@ -743,8 +829,7 @@ def _temperature_labels(
     right: int,
     precip_bars: list[dict[str, object]],
     precip_font_size: int,
-    grid_lines: list[dict[str, object]],
-    grid_font_size: int,
+    precip_weight: FontWeight,
 ) -> list[dict[str, Any]]:
     """Place temperature text below the curve clear of other labels.
 
@@ -758,22 +843,17 @@ def _temperature_labels(
         right: Plot's right edge.
         precip_bars: Precipitation bars with optional amount labels.
         precip_font_size: Precipitation label font size in pixels.
-        grid_lines: Grid lines with their left-axis labels.
-        grid_font_size: Grid label font size in pixels.
+        precip_weight: Resolved precipitation label weight, so the
+            measured label boxes match the rendered face.
 
     Returns:
         Temperature text positions; labels that cannot fit are omitted.
         Precipitation bars and their priority-selected labels are retained.
     """
-    from ..render import _load_font
+    from ..render import _load_font, _load_role_font
 
     font = _load_font(font_size, medium=True)
-    precip_font = _load_font(precip_font_size, bold=True)
-    grid_font = _load_font(grid_font_size)
-    axis_right = left + max(
-        (grid_font.getlength(str(grid["label"])) for grid in grid_lines),
-        default=0,
-    )
+    precip_font = _load_role_font(precip_font_size, precip_weight)
     obstacles: list[tuple[float, float, float, float]] = []
     for bar in precip_bars:
         if not bar.get("label"):
@@ -781,16 +861,6 @@ def _temperature_labels(
         half = precip_font.getlength(str(bar["label"])) / 2
         x, y = float(str(bar["label_x"])), float(str(bar["label_y"]))
         obstacles.append((x - half, y - precip_font_size, x + half, y + gap))
-    for grid in grid_lines:
-        y = float(str(grid["label_y"]))
-        obstacles.append(
-            (
-                left,
-                y - grid_font_size,
-                left + grid_font.getlength(str(grid["label"])),
-                y + gap,
-            )
-        )
     labels: list[dict[str, Any]] = []
     text_h = math.ceil(font_size * 1.3)
     for column in columns:
@@ -802,12 +872,6 @@ def _temperature_labels(
             if column["anchor"] == "start"
             else (x - width if column["anchor"] == "end" else x - width / 2)
         )
-        # At the first column, move text just past the Y-axis labels.
-        # Moving it down instead would cascade through every grid label
-        # and detach the reading from its temperature curve.
-        if column["anchor"] == "start" and grid_lines:
-            x_left = max(x_left, axis_right + gap)
-            x = x_left
         x_right = x_left + width
         if x_left < left or x_right > right:
             continue
@@ -837,10 +901,142 @@ def _temperature_labels(
     return labels
 
 
+def _y_axis_layout(
+    y_min: float,
+    y_max: float,
+    font_sz: int,
+    weight: FontWeight,
+    content_left: int,
+    content_right: int,
+) -> tuple[list[int], int, int]:
+    """Lay out the Y-axis gridlines and reserve the label gutter.
+
+    Gridline values are picked first (a 5-degree step on small
+    ranges, 10 on wide ones), then the widest formatted label sizes
+    the left gutter: labels are left-anchored at ``content_left``,
+    so the gutter is the widest label plus a half-font gap --
+    mirroring the label-width gutter ``_build_graph_context()``
+    reserves for GRAPH's Y-axis labels.  The chart is anchored to
+    the right of that gutter so the labels never render on top of
+    it.
+
+    Args:
+        y_min: Y-axis lower bound.
+        y_max: Y-axis upper bound.
+        font_sz: Resolved grid-label font size in pixels.
+        weight: Resolved grid-label weight, so the measured advance
+            widths match the face the template renders.
+        content_left: X pixel coordinate of the content area's left
+            edge, where the labels are anchored.
+        content_right: X pixel coordinate of the content area's
+            right edge, which is also the plot's right edge.
+
+    Returns:
+        ``(grid_values, plot_left, plot_w)``: the gridline values,
+        the X coordinate the chart is anchored at, and the plot
+        width.
+    """
+    from ..render import _load_role_font
+
+    step = 5 if (y_max - y_min) <= 30 else 10
+    grid_values: list[int] = []
+    grid_val = math.ceil(y_min / step) * step
+    while grid_val <= y_max:
+        grid_values.append(grid_val)
+        grid_val += step
+
+    grid_font = _load_role_font(font_sz, weight)
+    label_w = max(
+        (round(grid_font.getlength(f"{v:g}°")) for v in grid_values),
+        default=0,
+    )
+    label_gap = font_sz // 2
+    plot_left = content_left + label_w + label_gap
+    plot_w = max(1, content_right - plot_left)
+    return grid_values, plot_left, plot_w
+
+
+def _line_width(widget: MeteogramWidget, h: int) -> int:
+    """Resolve the temperature curve's stroke width.
+
+    An explicit ``line_width`` is an absolute pixel value.  When it
+    is omitted (or empty, as an untouched editor number field
+    produces), the width stays proportional to the widget height --
+    the pre-option behaviour -- so existing configs render exactly
+    as they did before the option existed.  A malformed value falls
+    back to that same derived width rather than failing the render.
+
+    Args:
+        widget: Widget config dict, carrying the optional
+            ``line_width`` key.
+        h: Widget height in pixels, used for the derived default.
+
+    Returns:
+        Stroke width in pixels.
+    """
+    default_width = max(2, round(h * 0.012))
+    raw = widget.get("line_width")
+    if raw is None or raw == "":
+        return default_width
+    try:
+        return int(float(raw))
+    except (ValueError, TypeError):
+        return default_width
+
+
+def _curve_geometry(
+    curve_pts: list[tuple[int, int]],
+    plot_bottom: int,
+    smoothing: bool,
+    show_fill: bool,
+) -> tuple[str, str, str, str]:
+    """Build the curve's line and fill geometry.
+
+    Mirrors ``_line_series()``'s split: a midpoint Q-curve ``path``
+    when ``smoothing`` is on, a straight-segment ``points`` list
+    otherwise, with the fill following the same split (a
+    ``_smooth_fill()`` closure for the smooth path, a baseline
+    polygon for the polyline).  Only one of each pair is non-empty,
+    so the template picks the matching SVG element.
+
+    Args:
+        curve_pts: Ordered ``(x, y)`` pixel coordinates,
+            oldest-to-newest.
+        plot_bottom: Y pixel coordinate of the plot's bottom edge,
+            which the fill drops to.
+        smoothing: When ``True`` use a midpoint Q-curve path; when
+            ``False`` use straight segments.
+        show_fill: When ``True`` close the curve down to the plot
+            baseline to produce a filled area.
+
+    Returns:
+        ``(curve_path, curve_points, fill_path, fill_points)``.
+    """
+    if len(curve_pts) < 2:
+        return "", "", "", ""
+    if not smoothing:
+        points_str = " ".join(f"{px},{py}" for px, py in curve_pts)
+        fill_points = ""
+        if show_fill:
+            fill_poly = [
+                *curve_pts,
+                (curve_pts[-1][0], plot_bottom),
+                (curve_pts[0][0], plot_bottom),
+            ]
+            fill_points = " ".join(f"{px},{py}" for px, py in fill_poly)
+        return "", points_str, "", fill_points
+    path = _smooth_path(curve_pts)
+    fill_path = ""
+    if show_fill and path:
+        fill_path = _smooth_fill(path, curve_pts, plot_bottom)
+    return path, "", fill_path, ""
+
+
 def _prune_overlapping_day_markers(
     day_markers: list[dict[str, object]],
     font_sz: int,
     content_right: int,
+    weight: FontWeight = FontWeight.REGULAR,
 ) -> list[dict[str, object]]:
     """Drop day-boundary labels that would overlap or overflow.
 
@@ -866,13 +1062,16 @@ def _prune_overlapping_day_markers(
         font_sz: Day-label font size in pixels, used to measure
             label width.
         content_right: X coordinate of the plot's right edge.
+        weight: Resolved weight of the day-label role, so the
+            measured advance widths match the face the template
+            renders.
 
     Returns:
         The marker list with overlapping/overflowing labels removed.
     """
-    from ..render import _load_font
+    from ..render import _load_role_font
 
-    font = _load_font(font_sz)
+    font = _load_role_font(font_sz, weight)
 
     def label_extent(marker: dict[str, object]) -> int:
         """Return a marker label's estimated rendered right edge."""
@@ -912,8 +1111,8 @@ def _compute_precip_bars(
     map_x: Callable[[float], int],
     plot_top: int,
     plot_bottom: int,
-    content_left: int,
-    content_right: int,
+    plot_left: int,
+    plot_right: int,
 ) -> list[dict[str, object]]:
     """Compute precipitation bar rects for the meteogram plot.
 
@@ -931,12 +1130,10 @@ def _compute_precip_bars(
         plot_top: Y pixel coordinate of the plot's top edge.
         plot_bottom: Y pixel coordinate of the plot's bottom edge
             (baseline bars grow up from).
-        content_left: X pixel coordinate of the plot's left edge,
-            used to clamp bars so they don't overhang the content
-            area.
-        content_right: X pixel coordinate of the plot's right edge,
-            used to clamp bars so they don't overhang the content
-            area.
+        plot_left: X pixel coordinate of the plot's left edge,
+            used to clamp bars so they don't overhang the plot.
+        plot_right: X pixel coordinate of the plot's right edge,
+            used to clamp bars so they don't overhang the plot.
 
     Returns:
         Bar rects as ``{"x", "y", "w", "h", "value", "value_str"}``
@@ -977,12 +1174,12 @@ def _compute_precip_bars(
     bars: list[dict[str, object]] = []
     for ts, precip_val, precip_str in precip_vals:
         bar_h = max(1, round(precip_val / precip_max * max_bar_h))
-        # Clamp so the bar stays inside the content area at both
-        # edges (the first point maps to content_left, the last
-        # to content_right).
+        # Clamp so the bar stays inside the plot at both edges
+        # (the first point maps to plot_left, the last to
+        # plot_right).
         bar_x = max(
-            content_left,
-            min(map_x(ts) - bar_w // 2, content_right - bar_w),
+            plot_left,
+            min(map_x(ts) - bar_w // 2, plot_right - bar_w),
         )
         bars.append(
             {
@@ -1022,8 +1219,9 @@ def _label_precip_bars(
     config: DisplayConfig,
     font_sz: int,
     plot_top: int,
-    content_left: int,
-    content_right: int,
+    plot_left: int,
+    plot_right: int,
+    weight: FontWeight = FontWeight.BOLD,
 ) -> list[dict[str, object]]:
     """Attach bottom-aligned amount labels fully inside precipitation bars.
 
@@ -1043,21 +1241,21 @@ def _label_precip_bars(
         font_sz: Precipitation label font size in pixels.
         plot_top: Y pixel coordinate of the plot's top edge, used
             to keep labels inside the visible plot.
-        content_left: X pixel coordinate of the plot's left edge,
+        plot_left: X pixel coordinate of the plot's left edge,
             used to drop labels that would overhang it.
-        content_right: X pixel coordinate of the plot's right edge,
+        plot_right: X pixel coordinate of the plot's right edge,
             used to drop labels that would overhang it.
+        weight: Resolved weight of the precipitation-label role, so
+            the measured widths reflect what actually renders.
 
     Returns:
         New bar dicts, each with an added ``label`` key (possibly
         empty). ``label_x`` and ``label_y`` are only present when
         ``label`` is non-empty.
     """
-    from ..render import _load_font
+    from ..render import _load_role_font
 
-    # Bold to match the template's font-weight="bold", so measured
-    # widths reflect what actually renders.
-    font = _load_font(font_sz, bold=True)
+    font = _load_role_font(font_sz, weight)
     padding = max(2, round(font_sz * 0.15))
 
     # Candidate labels that could be placed: (index, value, left,
@@ -1089,8 +1287,8 @@ def _label_precip_bars(
         # including any descenders, at the requested bottom inset.
         label_y = round(bar_y + bar_h - padding - ink_bottom)
         if (
-            left_edge < max(content_left, bar_x) + padding
-            or right_edge > min(content_right, bar_x + bar_w) - padding
+            left_edge < max(plot_left, bar_x) + padding
+            or right_edge > min(plot_right, bar_x + bar_w) - padding
             or label_y + ink_top < max(plot_top, bar_y) + padding
         ):
             continue
@@ -1135,18 +1333,56 @@ def _label_precip_bars(
     return labeled
 
 
-def _day_label(d: datetime.date, language: str) -> str:
-    """Return a day-boundary label: "Weekday Mon D".
+def _day_label_format(widget: MeteogramWidget) -> DayLabelFormat:
+    """Resolve the day-boundary label format option.
+
+    Args:
+        widget: Widget config dict, carrying the optional
+            ``day_label_format`` key.
+
+    Returns:
+        The configured format.  An unknown or non-string value
+        (stale or hand-edited configs) falls back to
+        ``DayLabelFormat.WEEKDAY_MONTH_DAY`` rather than failing the
+        render.
+    """
+    raw = widget.get("day_label_format", DayLabelFormat.WEEKDAY_MONTH_DAY)
+    try:
+        return DayLabelFormat(raw)
+    except (ValueError, TypeError):
+        return DayLabelFormat.WEEKDAY_MONTH_DAY
+
+
+def _day_label(
+    d: datetime.date,
+    language: str,
+    fmt: DayLabelFormat = DayLabelFormat.WEEKDAY_MONTH_DAY,
+) -> str:
+    """Return a day-boundary label in the configured format.
 
     Args:
         d: Date to format.
         language: BCP 47 language code.
+        fmt: Label format, e.g. ``DayLabelFormat.WEEKDAY_ABBREV``
+            for "Sun".  The default,
+            ``DayLabelFormat.WEEKDAY_MONTH_DAY``, renders "Sun Oct
+            18".
 
     Returns:
         Formatted label string.
     """
-    from ..render import _month_abbrev, _weekday_abbrev
+    from ..render import (
+        _babel_format_date,
+        _month_abbrev,
+        _weekday_abbrev,
+    )
 
     weekday = _weekday_abbrev(d, language)
+    if fmt is DayLabelFormat.WEEKDAY_ABBREV:
+        return weekday
+    if fmt is DayLabelFormat.WEEKDAY_WIDE:
+        return _babel_format_date(d, "EEEE", language)
     month = _month_abbrev(d, language)
+    if fmt is DayLabelFormat.MONTH_DAY:
+        return f"{month} {d.day}"
     return f"{weekday} {month} {d.day}"

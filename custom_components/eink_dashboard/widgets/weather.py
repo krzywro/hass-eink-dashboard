@@ -20,7 +20,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import ceil
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import markupsafe
 from babel import UnknownLocaleError
@@ -32,7 +32,7 @@ from ..const import (
     FONT_SIZE_WEATHER,
     PADDING,
     DisplayConfig,
-    Widget,
+    FontWeight,
 )
 from ..svg_render import (
     _ICONS_DIR,
@@ -51,6 +51,9 @@ from ._helpers import (
     _widget_dim,
 )
 from .graph import _maybe_grayscale_stops
+
+if TYPE_CHECKING:
+    from ..widget_config import WeatherWidget
 
 # Weather base geometry at scale=1.0
 # (font_size == FONT_SIZE_WEATHER == 32).  Each value is multiplied
@@ -271,16 +274,12 @@ def _today_labels(
     today = forecast[0] if forecast else {}
     nf = config.get("number_format", "language")
     lang = config.get("language", "en")
-    hi, lo, precip = (
-        today.get("temperature"),
-        today.get("templow"),
-        today.get("precipitation"),
-    )
+    hi, lo = today.get("temperature"), today.get("templow")
     return (
         f"{_fmt_temp(hi, nf, lang)}°" if hi is not None else "",
         f"{_fmt_temp(lo, nf, lang)}°" if lo is not None else "",
-        f"{_fmt(str(precip), config)}{precip_unit}"
-        if precip is not None
+        _precip_text(today, precip_unit, config, show_zero_amount=True)
+        if today
         else "",
     )
 
@@ -521,8 +520,56 @@ def _forecast_divider_extra(
     return 0
 
 
+def _precip_text(
+    entry: dict[str, Any],
+    unit: str,
+    config: DisplayConfig,
+    *,
+    show_zero_amount: bool = False,
+) -> str:
+    """Return the precipitation text for one forecast entry.
+
+    Prefers the forecast amount.  Some providers give no amount at
+    all and report only ``precipitation_probability`` (the Met Office
+    daily forecast sends ``precipitation: null`` for every day), so
+    the probability is shown instead, as a percentage.  A probability
+    of zero is left out, as a zero amount is in the forecast row.
+
+    Args:
+        entry: One forecast entry.
+        unit: Precipitation unit from the entity attributes.
+        config: Display config, for locale number formatting.
+        show_zero_amount: Show an amount of exactly zero rather than
+            leaving it out; today's row has always shown ``0mm``.  A
+            negative or non-numeric amount is never shown, whatever
+            this flag says.
+
+    Returns:
+        ``"5mm"``, ``"40%"``, or ``""`` when there is nothing to show.
+    """
+    amount = entry.get("precipitation")
+    if amount is not None:
+        try:
+            value = float(amount)
+        except (TypeError, ValueError):
+            return ""
+        if value > 0 or (value == 0 and show_zero_amount):
+            return f"{_fmt(str(amount), config)}{unit}"
+        return ""
+    probability = entry.get("precipitation_probability")
+    if probability is None:
+        return ""
+    try:
+        percent = round(float(probability))
+    except (TypeError, ValueError):
+        return ""
+    if percent <= 0:
+        return ""
+    return f"{_fmt(str(percent), config)}%"
+
+
 def _build_weather_context(
-    widget: Widget,
+    widget: WeatherWidget,
     config: DisplayConfig,
 ) -> dict[str, object]:
     """Build Jinja2 template context for the weather widget.
@@ -534,7 +581,17 @@ def _build_weather_context(
         widget: Widget config dict.  Recognised keys:
             ``entity``, ``x``, ``y``, ``w``, ``font_size``,
             ``forecast_days``, ``card_style``, ``mode``,
-            ``temperature_entity``, ``humidity_entity``, ``show_sun_times``.
+            ``temperature_entity``, ``humidity_entity``, ``show_sun_times``,
+            ``fonts`` (per-role font weight overrides — a mapping
+            of role name to ``{"size": int, "weight": str}``; roles
+            are ``"temp"`` (default ``"bold"``), ``"detail"``
+            (default ``"regular"``), and ``"precip"`` (default
+            ``"regular"``).  Weather geometry is coupled to
+            ``font_size`` via a single scale factor, so an explicit
+            ``size`` is ignored for this widget — only ``weight`` is
+            read, letting a role be unbolded without disturbing the
+            layout.  An unrecognised weight keeps the role's
+            default).
         config: Display config with ``width``, ``height``,
             ``states``, ``display_levels``, ``time_zone``, ``time_format``,
             ``language``, and optional HA-provided ``weather_labels``.
@@ -551,10 +608,12 @@ def _build_weather_context(
         _babel_format_date,
         _compute_metrics,
         _fmt_temp,
+        _font_weight_svg,
         _get_today,
-        _load_font,
+        _load_role_font,
         _weekday_abbrev,
         format_number,
+        resolve_font,
     )
 
     entity_id = widget.get("entity", "")
@@ -601,13 +660,27 @@ def _build_weather_context(
         # matches the rendered content, not the full canvas.
         svg_w = _widget_dim(widget, "w", card_w)
 
+    # Per-role font weights.  Weather geometry is driven entirely by
+    # ``font_size`` (via ``scale``) so the roles here expose
+    # weight-only overrides: the ``size`` half of each ``resolve_font``
+    # result is deliberately discarded, keeping every size derived
+    # from ``scale``.
+    temp_font_sz = round(_WX_FONT_XL * scale)
+    detail_font_sz = round(_WX_FONT_SM * scale)
+    precip_font_sz = round(_WX_FONT_XS * scale)
+    _, temp_weight = resolve_font(
+        widget, "temp", temp_font_sz, FontWeight.BOLD
+    )
+    _, detail_weight = resolve_font(widget, "detail", detail_font_sz)
+    _, precip_weight = resolve_font(widget, "precip", precip_font_sz)
+
     # PIL fonts for text measurement only — never used for
     # drawing.  Affects: temp_h, temp_bbox (getbbox) and
-    # text_w_i (getlength) below.
-    # Bold is used for font_xl because the temperature text
-    # renders with font-weight="bold" in the SVG template.
-    font_xl = _load_font(round(_WX_FONT_XL * scale), bold=True)
-    font_sm = _load_font(round(_WX_FONT_SM * scale))
+    # text_w_i (getlength) below.  The weight-matched faces are
+    # required so measured advance widths match the rendered glyphs.
+    font_xl = _load_role_font(temp_font_sz, temp_weight)
+    font_sm = _load_role_font(detail_font_sz, detail_weight)
+    font_xs = _load_role_font(precip_font_sz, precip_weight)
 
     # Entity attributes.
     condition = state.get("state", "")
@@ -697,6 +770,8 @@ def _build_weather_context(
         temp_text = f"{format_number(f'{temp:.1f}', nf, lang)}{temp_unit}"
     else:
         temp_text = f"{_fmt_temp(temp, nf, lang)}{temp_unit}"
+    # Pillow types getbbox() as floats; the layout below is integer
+    # pixel math.
     sun_layout = None
     if show_current and widget.get("show_sun_times", False):
         sun_layout = _build_sun_layout(
@@ -704,9 +779,11 @@ def _build_weather_context(
         )
         icon_size = sun_layout.icon_size
         icon_right_pad = sun_layout.icon_right_pad
-        font_xl = _load_font(sun_layout.temp_font_size, bold=True)
+        font_xl = _load_role_font(sun_layout.temp_font_size, temp_weight)
     temp_bbox = font_xl.getbbox(temp_text)
-    temp_h = temp_bbox[3] - temp_bbox[1]
+    temp_top = round(temp_bbox[1])
+    temp_bottom = round(temp_bbox[3])
+    temp_h = temp_bottom - temp_top
 
     top_pad = m.padding
 
@@ -789,10 +866,10 @@ def _build_weather_context(
         if sun_layout
         else (
             _cap_weather_font_xl(
-                round(_WX_FONT_XL * scale),
+                temp_font_sz,
                 font_xl,
                 font_sm,
-                _load_font(round(_WX_FONT_XS * scale)),
+                font_xs,
                 temp_text,
                 hilo_right - temp_x - pad,
                 today_hi,
@@ -801,7 +878,6 @@ def _build_weather_context(
             )
         )
     )
-    font_xs = _load_font(round(_WX_FONT_XS * scale))
     hilo_width = max(
         round(font_sm.getlength(today_hi)),
         round(font_sm.getlength(today_lo)),
@@ -812,7 +888,9 @@ def _build_weather_context(
         if sun_layout
         else hilo_right - hilo_width - pad
     )
-    temp_width = _load_font(font_xl_size, bold=True).getlength(temp_text)
+    temp_width = _load_role_font(font_xl_size, temp_weight).getlength(
+        temp_text
+    )
     # Center on the content axis, clamping to the space between columns.
     # Measure the final font size because width fitting can shrink it.
     temp_x = max(
@@ -825,10 +903,10 @@ def _build_weather_context(
 
     # row1_bottom mirrors PIL's max() between icon bottom and
     # the bottom of the temperature glyph.
-    temp_y_pil = icon_cy - temp_bbox[1] - temp_h // 2
+    temp_y_pil = icon_cy - temp_top - temp_h // 2
     row1_bottom = max(
         content_top + icon_size,
-        temp_y_pil + temp_bbox[3],
+        temp_y_pil + temp_bottom,
     )
 
     # Condition icon SVG and detail row are only needed when the
@@ -871,7 +949,7 @@ def _build_weather_context(
     # consistent with today's hi/lo/precip shown above; falls back
     # to the real current date when no forecast data is available.
     feels_like_text = ""
-    feels_like_font_size = round(_WX_FONT_SM * scale)
+    feels_like_font_size = detail_font_sz
     feels_like_x = 0
     feels_like_y = 0
     date_text = ""
@@ -1020,12 +1098,7 @@ def _build_weather_context(
             fc_lo = (
                 f"{_fmt_temp(fc_lo_val, nf, lang)}°" if fc_lo_val != "" else ""
             )
-            fc_p = day.get("precipitation")
-            fc_precip = (
-                f"{_fmt(str(fc_p), config)}{precip_unit_fc}"
-                if fc_p is not None and fc_p > 0
-                else ""
-            )
+            fc_precip = _precip_text(day, precip_unit_fc, config)
             icon_cy_fc = forecast_y + round(_WX_FC_ICON_CY * scale)
             forecast_entries.append(
                 {
@@ -1062,11 +1135,15 @@ def _build_weather_context(
         "temp_x": temp_x,
         "temp_y": temp_y,
         "font_xl": font_xl_size,
-        "font_sm": round(_WX_FONT_SM * scale),
+        "font_sm": detail_font_sz,
         "sun_items": sun_layout.items if sun_layout else [],
         "sun_font_size": sun_layout.font_size if sun_layout else 0,
-        # font_xs is template-only; no PIL measurement needed.
-        "font_xs": round(_WX_FONT_XS * scale),
+        # font_xs is template-only; no PIL measurement needed beyond
+        # the weight-matched face used for the temp-width cap above.
+        "font_xs": precip_font_sz,
+        "temp_font_weight": _font_weight_svg(temp_weight),
+        "detail_font_weight": _font_weight_svg(detail_weight),
+        "precip_font_weight": _font_weight_svg(precip_weight),
         "hilo_right": hilo_right,
         "hi_text": today_hi,
         "hi_y": vis_top,

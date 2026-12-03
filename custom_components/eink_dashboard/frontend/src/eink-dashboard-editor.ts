@@ -210,6 +210,22 @@ export const WIDGET_TYPES: Record<string, WidgetTypeMeta> = {
       card_style: DEFAULT_CARD_STYLE,
     },
   },
+  week_calendar: {
+    label: "Week calendar",
+    description: "Weekly grid of events from a calendar entity",
+    icon: "mdi:calendar-week",
+    defaults: {
+      type: "week_calendar",
+      x: 24,
+      y: 0,
+      // Fills the default 758 px display width; resize as needed.
+      w: 710,
+      h: 440,
+      entity: "",
+      start_hour: 8,
+      end_hour: 20,
+    },
+  },
   sensor: {
     label: "Sensor",
     description: "Single sensor with optional history sparkline graph",
@@ -291,19 +307,24 @@ const COLOR_OPTIONS = [
  * @returns Schema array with x and y number fields.
  */
 function posXY(d: DisplayConfig): HaFormSchema[] {
+  // Position and size fields take any whole pixel.  Dragging in the
+  // preview still snaps to the grid, but a typed value must reach
+  // the display's own edges, which need not fall on it (a Kindle
+  // Paperwhite is 758 px wide), and shift-drag edge snapping can
+  // produce off-grid values the form would otherwise reject.
   return [
     {
       name: "x",
       default: 24,
       selector: {
-        number: { min: 0, max: d.width, step: 8, mode: "box" },
+        number: { min: 0, max: d.width, step: 1, mode: "box" },
       },
     },
     {
       name: "y",
       default: 0,
       selector: {
-        number: { min: 0, max: d.height, step: 8, mode: "box" },
+        number: { min: 0, max: d.height, step: 1, mode: "box" },
       },
     },
   ];
@@ -321,7 +342,7 @@ function posXYW(d: DisplayConfig): HaFormSchema[] {
     {
       name: "w",
       selector: {
-        number: { min: 0, max: d.width, step: 8, mode: "box" },
+        number: { min: 0, max: d.width, step: 1, mode: "box" },
       },
     },
   ];
@@ -340,7 +361,7 @@ function posXYWH(d: DisplayConfig): HaFormSchema[] {
       name: "h",
       selector: {
         number: {
-          min: 20, max: d.height, step: 8, mode: "box",
+          min: 20, max: d.height, step: 1, mode: "box",
         },
       },
     },
@@ -436,19 +457,6 @@ function weatherModeSelector(): HaFormSchema {
 }
 
 /**
- * Bold-value boolean toggle.
- *
- * @returns A single ha-form schema entry.
- */
-function boldValueSelector(): HaFormSchema {
-  return {
-    name: "bold_value",
-    default: false,
-    selector: { boolean: {} },
-  };
-}
-
-/**
  * Decimal-places number input.
  *
  * Overrides HA's `display_precision` and device-class defaults when
@@ -495,6 +503,69 @@ function hideIconSelector(): HaFormSchema {
     name: "hide_icon",
     default: false,
     selector: { boolean: {} },
+  };
+}
+
+/**
+ * Entities list: one object per row, with an optional display name.
+ *
+ * A plain entity ID in stored config is coerced to ``{ entity }``
+ * before the form sees it. Divider and section rows pass through
+ * unchanged so YAML-only rows are not dropped on save.
+ *
+ * @param entries - Stored ``entities`` list (strings or row objects).
+ * @returns Rows safe to bind to the object selector.
+ */
+export function normalizeEntitiesRows(
+  entries: readonly unknown[],
+): unknown[] {
+  return entries.map((entry) => {
+    if (typeof entry === "string") {
+      return { entity: entry };
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return entry;
+    }
+    const row = { ...(entry as Record<string, unknown>) };
+    if (typeof row.name === "string" && row.name.trim() === "") {
+      delete row.name;
+    }
+    return row;
+  });
+}
+
+/**
+ * Entities-list field: entity picker plus a display-name override.
+ *
+ * Matches HA's Entities card, where each row can replace the
+ * entity's friendly name with a label chosen for the dashboard.
+ *
+ * @returns A single ha-form schema entry.
+ */
+function entitiesListSelector(): HaFormSchema {
+  return {
+    name: "entities",
+    selector: {
+      object: {
+        multiple: true,
+        label_field: "entity",
+        description_field: "name",
+        fields: {
+          entity: {
+            label: "Entity",
+            required: true,
+            selector: { entity: {} },
+          },
+          name: {
+            label: "Display name",
+            description:
+              "Replaces the entity name on this row. "
+              + "Leave empty to use the friendly name.",
+            selector: { text: {} },
+          },
+        },
+      },
+    },
   };
 }
 
@@ -550,6 +621,76 @@ function nameAlignSelector(): HaFormSchema {
         ],
       },
     },
+  };
+}
+
+/**
+ * Font size number selector for a nested font role (8–72 px).
+ *
+ * @returns A single ha-form schema entry named `size`.
+ */
+function fontRoleSizeSelector(): HaFormSchema {
+  return {
+    name: "size",
+    selector: { number: { min: 8, max: 72, mode: "box" } },
+  };
+}
+
+/**
+ * Font weight dropdown selector for a nested font role.
+ *
+ * @returns A single ha-form schema entry named `weight`.
+ */
+function fontRoleWeightSelector(): HaFormSchema {
+  return {
+    name: "weight",
+    selector: {
+      select: {
+        options: [
+          { value: "regular", label: "Regular" },
+          { value: "medium", label: "Medium" },
+          { value: "bold", label: "Bold" },
+        ],
+        mode: "dropdown",
+      },
+    },
+  };
+}
+
+/**
+ * Nested "Fonts" section exposing per-role size and weight overrides.
+ *
+ * ha-form nests child values under the container `name` when
+ * `flatten` is unset, so this writes a `fonts` object keyed by role
+ * (`{ fonts: { value: { size, weight } } }`) — the shape
+ * `resolve_font` reads in the Python renderer.
+ *
+ * When `weightOnly` is set the per-role size selector is omitted and
+ * only weight overrides are exposed. The weather widget uses this
+ * because its text geometry is derived from `font_size`; a role size
+ * override there would be ignored by the renderer.
+ *
+ * @param roles - `[role, label]` pairs for the widget type.
+ * @param opts - `weightOnly` omits the size selector (weather only).
+ * @returns An expandable ha-form schema entry named `fonts`.
+ */
+function fontsSection(
+  roles: [string, string][],
+  opts: { weightOnly?: boolean } = {},
+): HaFormSchema {
+  return {
+    name: "fonts",
+    type: "expandable",
+    title: "Fonts",
+    icon: "mdi:format-font",
+    schema: roles.map(([role, label]) => ({
+      name: role,
+      type: "expandable",
+      title: label,
+      schema: opts.weightOnly
+        ? [fontRoleWeightSelector()]
+        : [fontRoleSizeSelector(), fontRoleWeightSelector()],
+    })),
   };
 }
 
@@ -840,7 +981,7 @@ export const SCHEMAS: Record<
               default: 24,
               selector: {
                 number: {
-                  min: 0, max: d.width, step: 8, mode: "box",
+                  min: 0, max: d.width, step: 1, mode: "box",
                 },
               },
             },
@@ -849,7 +990,7 @@ export const SCHEMAS: Record<
               default: 0,
               selector: {
                 number: {
-                  min: 0, max: d.height, step: 8, mode: "box",
+                  min: 0, max: d.height, step: 1, mode: "box",
                 },
               },
             },
@@ -859,7 +1000,7 @@ export const SCHEMAS: Record<
                 number: {
                   min: 0,
                   max: Math.max(d.width, d.height),
-                  step: 8,
+                  step: 1,
                   mode: "box",
                 },
               },
@@ -920,7 +1061,18 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [fontSizeSelector(FONT_SIZE_WEATHER), cardStyleSelector()],
+      schema: [
+        fontSizeSelector(FONT_SIZE_WEATHER),
+        cardStyleSelector(),
+        fontsSection(
+          [
+            ["temp", "Temperature"],
+            ["detail", "Detail"],
+            ["precip", "Precipitation"],
+          ],
+          { weightOnly: true }
+        ),
+      ],
     },
   ],
 
@@ -971,7 +1123,14 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [cardStyleSelector(), iconStyleSelector(), boldValueSelector()],
+      schema: [
+        cardStyleSelector(),
+        iconStyleSelector(),
+        fontsSection([
+          ["primary", "Primary"],
+          ["secondary", "Secondary"],
+        ]),
+      ],
     },
   ],
 
@@ -1024,9 +1183,13 @@ export const SCHEMAS: Record<
       schema: [
         cardStyleSelector(),
         iconStyleSelector(),
-        boldValueSelector(),
         namePositionSelector(),
         nameAlignSelector(),
+        fontsSection([
+          ["value", "Value"],
+          ["name", "Name"],
+          ["unit", "Unit"],
+        ]),
       ],
     },
   ],
@@ -1042,10 +1205,7 @@ export const SCHEMAS: Record<
       icon: "mdi:format-list-bulleted",
       schema: [
         { name: "title", selector: { text: {} } },
-        {
-          name: "entities",
-          selector: { entity: { multiple: true } },
-        },
+        entitiesListSelector(),
         decimalsSelector(),
       ],
     },
@@ -1069,9 +1229,15 @@ export const SCHEMAS: Record<
       schema: [
         cardStyleSelector(),
         iconStyleSelector(),
-        boldValueSelector(),
         hideIconSelector(),
         dividerWidthSelector(),
+        fontsSection([
+          ["title", "Title"],
+          ["row_primary", "Row primary"],
+          ["row_secondary", "Row secondary"],
+          ["value", "Value"],
+          ["section", "Section"],
+        ]),
       ],
     },
   ],
@@ -1125,6 +1291,10 @@ export const SCHEMAS: Record<
         cardStyleSelector(),
         iconStyleSelector("none"),
         headingAlignSelector(),
+        fontsSection([
+          ["heading", "Heading"],
+          ["badge", "Badge"],
+        ]),
       ],
     },
   ],
@@ -1169,7 +1339,11 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [colorSelector(), cardStyleSelector(), boldValueSelector()],
+      schema: [
+        colorSelector(),
+        cardStyleSelector(),
+        fontsSection([["label", "Label"]]),
+      ],
     },
   ],
 
@@ -1279,7 +1453,15 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [cardStyleSelector(), iconStyleSelector(), boldValueSelector()],
+      schema: [
+        cardStyleSelector(),
+        iconStyleSelector(),
+        fontsSection([
+          ["name", "Name"],
+          ["value", "Value"],
+          ["unit", "Unit"],
+        ]),
+      ],
     },
   ],
 
@@ -1338,9 +1520,71 @@ export const SCHEMAS: Record<
       icon: "mdi:palette",
       schema: [
         cardStyleSelector(),
-        boldValueSelector(),
         hideIconSelector(),
         dividerWidthSelector(),
+        fontsSection([
+          ["title", "Title"],
+          ["primary", "Primary"],
+          ["secondary", "Secondary"],
+          ["value", "Value"],
+        ]),
+      ],
+    },
+  ],
+  week_calendar: (d) => [
+    identitySection(),
+    {
+      name: "content",
+      type: "expandable",
+      flatten: true,
+      expanded: true,
+      title: "Content",
+      icon: "mdi:calendar-week",
+      schema: [
+        {
+          name: "entity",
+          required: true,
+          selector: { entity: { domain: "calendar", multiple: true } },
+        },
+        { name: "title", selector: { text: {} } },
+        {
+          name: "start_hour",
+          default: 8,
+          selector: {
+            number: { min: 0, max: 23, mode: "box" },
+          },
+        },
+        {
+          name: "end_hour",
+          default: 20,
+          selector: {
+            number: { min: 1, max: 24, mode: "box" },
+          },
+        },
+      ],
+    },
+    {
+      name: "layout_pos",
+      type: "expandable",
+      flatten: true,
+      title: "Layout",
+      icon: "mdi:move-resize",
+      schema: [{ type: "grid", name: "", schema: posXYWH(d) }],
+    },
+    {
+      name: "appearance",
+      type: "expandable",
+      flatten: true,
+      title: "Appearance",
+      icon: "mdi:palette",
+      schema: [
+        fontsSection([
+          ["title", "Title"],
+          ["day", "Day"],
+          ["hour", "Hour"],
+          ["time", "Time"],
+          ["event", "Event"],
+        ]),
       ],
     },
   ],
@@ -1395,9 +1639,14 @@ export const SCHEMAS: Record<
       icon: "mdi:palette",
       schema: [
         cardStyleSelector(),
-        boldValueSelector(),
         hideIconSelector(),
         dividerWidthSelector(),
+        fontsSection([
+          ["title", "Title"],
+          ["primary", "Primary"],
+          ["secondary", "Secondary"],
+          ["value", "Value"],
+        ]),
       ],
     },
   ],
@@ -1489,7 +1738,15 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [cardStyleSelector(), boldValueSelector()],
+      schema: [
+        cardStyleSelector(),
+        fontsSection([
+          ["value", "Value"],
+          ["unit", "Unit"],
+          ["name", "Name"],
+          ["segment", "Segment"],
+        ]),
+      ],
     },
   ],
   graph: (d) => [
@@ -1521,6 +1778,7 @@ export const SCHEMAS: Record<
           selector: { entity: {} },
         },
         { name: "name", selector: { text: {} } },
+        { name: "title", selector: { text: {} } },
         { name: "icon", selector: { icon: {} } },
         { name: "unit", selector: { text: {} } },
         decimalsSelector(),
@@ -1768,6 +2026,56 @@ export const SCHEMAS: Record<
       ],
     },
     {
+      name: "axes",
+      type: "expandable",
+      flatten: true,
+      title: "Axes",
+      icon: "mdi:axis-arrow",
+      schema: [
+        {
+          type: "grid",
+          name: "",
+          schema: [
+            {
+              name: "x_axis_ticks",
+              default: 2,
+              selector: { number: { min: 2, max: 12, mode: "box" } },
+            },
+            {
+              name: "y_axis_ticks",
+              default: 2,
+              selector: { number: { min: 2, max: 12, mode: "box" } },
+            },
+            {
+              name: "x_axis_tick_marks",
+              default: false,
+              selector: { boolean: {} },
+            },
+            {
+              name: "y_axis_tick_marks",
+              default: false,
+              selector: { boolean: {} },
+            },
+            {
+              name: "x_axis_grid",
+              default: false,
+              selector: { boolean: {} },
+            },
+            {
+              name: "y_axis_grid",
+              default: false,
+              selector: { boolean: {} },
+            },
+          ],
+        },
+        {
+          name: "y_axis_unit",
+          default: false,
+          selector: { boolean: {} },
+        },
+      ],
+    },
+    {
       name: "layout",
       type: "expandable",
       flatten: true,
@@ -1781,7 +2089,15 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [cardStyleSelector(), boldValueSelector()],
+      schema: [
+        cardStyleSelector(),
+        fontsSection([
+          ["name", "Name"],
+          ["value", "Value"],
+          ["unit", "Unit"],
+          ["axis", "Axis"],
+        ]),
+      ],
     },
   ],
   meteogram: (d) => [
@@ -1834,6 +2150,21 @@ export const SCHEMAS: Record<
           default: true,
           selector: { boolean: {} },
         },
+        {
+          name: "day_label_format",
+          default: "weekday_month_day",
+          selector: {
+            select: {
+              mode: "dropdown",
+              options: [
+                { value: "weekday_month_day", label: "Sun Oct 18" },
+                { value: "weekday_abbrev", label: "Sun" },
+                { value: "weekday_wide", label: "Sunday" },
+                { value: "month_day", label: "Oct 18" },
+              ],
+            },
+          },
+        },
       ],
     },
     {
@@ -1850,7 +2181,31 @@ export const SCHEMAS: Record<
       flatten: true,
       title: "Appearance",
       icon: "mdi:palette",
-      schema: [cardStyleSelector()],
+      schema: [
+        {
+          name: "line_width",
+          selector: {
+            number: { min: 1, max: 10, mode: "box" },
+          },
+        },
+        {
+          name: "smoothing",
+          default: true,
+          selector: { boolean: {} },
+        },
+        {
+          name: "show_fill",
+          default: false,
+          selector: { boolean: {} },
+        },
+        cardStyleSelector(),
+        fontsSection([
+          ["day", "Day"],
+          ["hour", "Hour"],
+          ["grid", "Grid"],
+          ["precip", "Precipitation"],
+        ]),
+      ],
     },
   ],
 };
@@ -1879,6 +2234,23 @@ export const HELPERS: Record<string, string> = {
   show_all:
     "When off, the widget is empty if no collection falls "
     + "within the next 3 days.",
+  x_axis_ticks:
+    "Maximum number of time labels. 2 shows only the oldest and "
+    + "newest time; more adds labels at round times (fewer are "
+    + "shown when they would overlap).",
+  y_axis_ticks:
+    "Maximum number of value labels. 2 shows only min and max; "
+    + "more adds labels at round values.",
+  x_axis_tick_marks: "Short marks below the graph at each time label.",
+  y_axis_tick_marks: "Short marks beside the graph at each value label.",
+  x_axis_grid:
+    "Vertical lines across the graph at each time label "
+    + "(dotted on black-and-white displays).",
+  y_axis_grid:
+    "Horizontal lines across the graph at each value label "
+    + "(dotted on black-and-white displays).",
+  y_axis_unit:
+    "Append the unit (or the Unit override) to the value labels.",
 };
 
 export const LABELS: Record<string, string> = {
@@ -1902,6 +2274,8 @@ export const LABELS: Record<string, string> = {
   border_radius: "Corner radius",
   direction: "Direction", style: "Style", length: "Length",
   font_size: "Font size",
+  size: "Size",
+  weight: "Weight",
   color: "Color",
   attribute: "Attribute",
   unit: "Unit",
@@ -1911,7 +2285,6 @@ export const LABELS: Record<string, string> = {
   badges: "Badges",
   card_style: "Card style",
   icon_style: "Icon style",
-  bold_value: "Bold value",
   divider_width: "Divider width",
   row_height: "Max row height",
   layout: "Layout",
@@ -1935,6 +2308,8 @@ export const LABELS: Record<string, string> = {
   hide_fill: "Hide fill",
   max_events: "Max events",
   days_ahead: "Days ahead",
+  start_hour: "First hour",
+  end_hour: "Last hour",
   min: "Minimum",
   max: "Maximum",
   gauge_type: "Gauge type",
@@ -1958,8 +2333,16 @@ export const LABELS: Record<string, string> = {
   show_icon: "Show icon",
   show_legend: "Show legend",
   smoothing: "Smoothing",
+  day_label_format: "Date format",
   show_labels: "Show labels",
   show_extrema: "Show extrema",
+  x_axis_ticks: "Time labels",
+  y_axis_ticks: "Value labels",
+  x_axis_tick_marks: "Time tick marks",
+  y_axis_tick_marks: "Value tick marks",
+  x_axis_grid: "Vertical grid lines",
+  y_axis_grid: "Horizontal grid lines",
+  y_axis_unit: "Show unit on value axis",
   group_by: "Group by",
   min_bound_range: "Min bound range",
   color_thresholds_transition: "Threshold transition",
@@ -2037,9 +2420,11 @@ export function getSummary(widget: Widget): string {
   if (
     t === "weather" || t === "tile" || t === "entity"
     || t === "sensor" || t === "calendar" || t === "gauge"
-    || t === "meteogram"
+    || t === "meteogram" || t === "week_calendar"
   ) {
-    return widget.entity || "(no entity)";
+    const entity = widget.entity;
+    const label = Array.isArray(entity) ? entity.join(", ") : entity;
+    return label || "(no entity)";
   }
   if (t === "graph") {
     const primary = widget.entity || "";
@@ -2648,6 +3033,15 @@ class EinkDashboardEditor extends HTMLElement {
     if ("color" in formData && formData.color !== undefined) {
       formData.color = String(formData.color);
     }
+    // The object selector edits row objects. Stored entity IDs are
+    // still plain strings; coerce them so each row can take a name
+    // without the selector spreading a string into character keys.
+    if (
+      widget.type === "entities"
+      && Array.isArray(formData.entities)
+    ) {
+      formData.entities = normalizeEntitiesRows(formData.entities);
+    }
 
     const form =
       document.createElement("ha-form") as unknown as HaFormElement;
@@ -2674,6 +3068,14 @@ class EinkDashboardEditor extends HTMLElement {
         }
         if ("fill_color" in data && data.fill_color !== undefined) {
           data.fill_color = parseInt(String(data.fill_color), 10) || 0;
+        }
+        // Drop a cleared display name so the row falls back to the
+        // entity's friendly name instead of rendering a blank label.
+        if (
+          widget.type === "entities"
+          && Array.isArray(data.entities)
+        ) {
+          data.entities = normalizeEntitiesRows(data.entities);
         }
         const cur = this._widgets[index] as
           unknown as Record<string, unknown>;

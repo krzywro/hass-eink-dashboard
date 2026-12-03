@@ -53,23 +53,32 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 from .const import (
+    DEFAULT_BLACK_DIVIDERS,
+    DEFAULT_BLACK_TEXT,
     DEFAULT_DISPLAY_LEVELS,
     DEFAULT_DITHER_ALGORITHM,
     DEFAULT_EXPOSURE,
     DEFAULT_HEIGHT,
     DEFAULT_MEASURED_PALETTE,
     DEFAULT_OPTIMIZE,
+    DEFAULT_PIXEL_FONT_LIMIT,
+    DEFAULT_PIXEL_FONTS,
     DEFAULT_SATURATION,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_USE_SYSTEM_FONTS,
     DEFAULT_WIDTH,
     DEVICE_PRESETS,
     DOMAIN,
+    PIXEL_FONT_LIMIT_OPTIONS,
     DateFormat,
+    FontFamily,
     NumberFormat,
     TimeFormat,
+    WebhookTarget,
     apply_screen_portion,
+    resolve_device_preset,
     resolve_display,
+    resolve_font_family,
 )
 
 _POSITIVE_INT = vol.All(int, vol.Range(min=1))
@@ -304,11 +313,9 @@ def _build_display_settings_schema(
         The voluptuous schema for the display settings form.
     """
     optimize = opts.get("optimize", DEFAULT_OPTIMIZE)
-    preset = DEVICE_PRESETS.get(opts.get("device_model", ""))
-    default_display_levels = (
-        preset.display_levels if preset else DEFAULT_DISPLAY_LEVELS
-    )
-    display_levels = int(opts.get("display_levels", default_display_levels))
+    preset = resolve_device_preset(opts)
+    display_levels = int(opts.get("display_levels", preset.display_levels))
+    font_family = resolve_font_family(opts)
     return vol.Schema(
         {
             vol.Required(
@@ -326,6 +333,46 @@ def _build_display_settings_schema(
                     mode=SelectSelectorMode.LIST,
                 )
             ),
+            vol.Optional(
+                "font_family",
+                default=font_family,
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    # No translation_key: the values are font names,
+                    # which hassfest rejects as translation keys
+                    # (uppercase), and they need no translation.
+                    # INTER is excluded: it is only used internally
+                    # as the TRMNL large-text fallback, not a
+                    # user-selectable primary family.
+                    options=[
+                        FontFamily.TRMNL.value,
+                        FontFamily.ROBOTO.value,
+                    ],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                "pixel_fonts",
+                default=opts.get("pixel_fonts", DEFAULT_PIXEL_FONTS),
+            ): bool,
+            vol.Optional(
+                "pixel_font_limit",
+                default=opts.get("pixel_font_limit", DEFAULT_PIXEL_FONT_LIMIT),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(PIXEL_FONT_LIMIT_OPTIONS),
+                    translation_key="pixel_font_limit",
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                "black_text",
+                default=opts.get("black_text", DEFAULT_BLACK_TEXT),
+            ): bool,
+            vol.Optional(
+                "black_dividers",
+                default=opts.get("black_dividers", DEFAULT_BLACK_DIVIDERS),
+            ): bool,
             vol.Optional(
                 "use_system_fonts",
                 default=opts.get("use_system_fonts", DEFAULT_USE_SYSTEM_FONTS),
@@ -801,6 +848,10 @@ class EinkDashboardConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["webhook_url"] = "invalid_url"
             else:
                 name = validated["label"] or self._name
+                target: WebhookTarget = {
+                    "name": name,
+                    "url": validated["webhook_url"],
+                }
                 return self.async_create_entry(
                     title=self._name,
                     data={},
@@ -808,12 +859,7 @@ class EinkDashboardConfigFlow(ConfigFlow, domain=DOMAIN):
                         **self._data,
                         "exposure": DEFAULT_EXPOSURE,
                         "saturation": DEFAULT_SATURATION,
-                        "webhook_urls": [
-                            {
-                                "name": name,
-                                "url": validated["webhook_url"],
-                            }
-                        ],
+                        "webhook_urls": [target],
                     },
                 )
         return self.async_show_form(
@@ -854,6 +900,10 @@ class EinkDashboardOptionsFlow(OptionsFlow):
             A create_entry ConfigFlowResult.
         """
         opts = deepcopy(dict(self.config_entry.options))
+        # A font chosen for the old device model may not suit the new
+        # one; drop it so the new model's default font applies.
+        if self._data.get("device_model") != opts.get("device_model"):
+            opts.pop("font_family", None)
         opts.update({**self._data, **extra})
         # ppi only applies to custom displays and is cleared when the
         # form field is left empty.
@@ -869,7 +919,9 @@ class EinkDashboardOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Show the options menu, adding remove_webhook if webhooks exist."""
-        webhooks = self.config_entry.options.get("webhook_urls", [])
+        webhooks: list[WebhookTarget] = self.config_entry.options.get(
+            "webhook_urls", []
+        )
         menu_options: list[str] = [
             "device_settings",
             "display_settings",
@@ -933,19 +985,17 @@ class EinkDashboardOptionsFlow(OptionsFlow):
             if not _is_valid_url(validated["webhook_url"]):
                 errors["webhook_url"] = "invalid_url"
             else:
-                existing = self.config_entry.options.get("webhook_urls", [])
+                existing: list[WebhookTarget] = self.config_entry.options.get(
+                    "webhook_urls", []
+                )
                 url = validated["webhook_url"]
                 if any(wh["url"] == url for wh in existing):
                     errors["webhook_url"] = "already_configured"
                 else:
                     opts = deepcopy(dict(self.config_entry.options))
                     name = validated["label"] or self.config_entry.title
-                    opts.setdefault("webhook_urls", []).append(
-                        {
-                            "name": name,
-                            "url": url,
-                        }
-                    )
+                    target: WebhookTarget = {"name": name, "url": url}
+                    opts.setdefault("webhook_urls", []).append(target)
                     return self.async_create_entry(data=opts)
         return self.async_show_form(
             step_id="add_webhook",
@@ -964,7 +1014,9 @@ class EinkDashboardOptionsFlow(OptionsFlow):
                 wh for wh in opts["webhook_urls"] if wh["url"] != url_to_remove
             ]
             return self.async_create_entry(data=opts)
-        webhooks = self.config_entry.options.get("webhook_urls", [])
+        webhooks: list[WebhookTarget] = self.config_entry.options.get(
+            "webhook_urls", []
+        )
         options: list[SelectOptionDict] = [
             SelectOptionDict(value=wh["url"], label=wh["name"])
             for wh in webhooks
@@ -1339,10 +1391,13 @@ class EinkDashboardOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Update refresh interval, optimize, and image quality settings.
 
-        Also collects ``use_system_fonts`` (top-level, off by default)
-        and, via the Advanced section, ``font_dir`` — both add glyph
-        fallback fonts for scripts the bundled Roboto font does not
-        cover, such as Hebrew, Arabic, or CJK. See docs/fonts.md.
+        Also collects ``font_family``, ``pixel_fonts`` (top-level, on
+        by default), ``pixel_font_limit`` (top-level, ``"auto"`` by
+        default), ``black_text`` (top-level, off by default),
+        ``black_dividers`` (top-level, off by default),
+        ``use_system_fonts`` (top-level, off by default),
+        and, via the Advanced section, ``font_dir``.
+        See docs/fonts.md for font and glyph fallback details.
 
         HA forms are static, so fields that depend on ``optimize`` or
         ``display_levels`` cannot appear while the user edits the form.
@@ -1356,10 +1411,9 @@ class EinkDashboardOptionsFlow(OptionsFlow):
         # stored options, or the newly revealed fields would be rejected.
         opts = self._display_settings_opts or self.config_entry.options
         expand_advanced = self._display_settings_opts is not None
-        device_model = opts.get("device_model", "")
-        preset = DEVICE_PRESETS.get(device_model)
+        preset = resolve_device_preset(opts)
         schema = _build_display_settings_schema(opts, expand_advanced)
-        if preset and preset.integration_dithers:
+        if preset.integration_dithers:
             optimize_note = (
                 "This device's Home Assistant integration handles image"
                 " optimization. Leave e-ink optimization disabled to"

@@ -36,6 +36,7 @@ export const ICON_FALLBACK: Record<string, string> = {
   "mdi:format-list-bulleted": "☰",
   "mdi:chart-line": "📈",
   "mdi:calendar": "📅",
+  "mdi:calendar-week": "🗓",
   "mdi:gauge": "◎",
   "mdi:rectangle-outline": "□",
   "mdi:weather-cloudy": "☁",

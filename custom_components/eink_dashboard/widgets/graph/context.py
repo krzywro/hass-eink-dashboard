@@ -18,22 +18,31 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ...const import (
+    COLOR_BLACK,
+    COLOR_LIGHT_GRAY,
     DEFAULT_CARD_STYLE,
     DEFAULT_ROW_H,
     PADDING,
     DisplayConfig,
-    Widget,
+    FontWeight,
+    color_to_hex,
 )
 from .._helpers import (
     _card_insets,
-    _color_context,
     _entity_info_context,
     _fmt,
+    _missing_entity_context,
     _resolve_precision,
     _widget_dim,
+)
+from .axes import (
+    _bar_axis_ticks,
+    _edge_ticks,
+    _time_axis_ticks,
+    _value_axis_ticks,
 )
 from .colors import _BAR_FILL_COLORS, _normalize_thresholds
 from .data import (
@@ -44,23 +53,32 @@ from .data import (
     _y_bounds,
 )
 from .geometry import (
+    _axis_font,
     _extrema_geometry,
-    _label_geometry,
+    _legend_band_height,
     _legend_geometry,
-    _secondary_label_geometry,
     _truncate_to_width,
 )
 from .series import _bar_series, _line_series
 
+if TYPE_CHECKING:
+    from ...widget_config import GraphWidget
+
+# Allowed range for x_axis_ticks / y_axis_ticks; matches the editor's
+# number selector.  The minimum is also the default (min/max labels).
+_MIN_AXIS_TICKS = 2
+_MAX_AXIS_TICKS = 12
+
 
 def _fix_header_layout(
     ctx: dict[str, object],
-    widget: Widget,
+    widget: GraphWidget,
     header_h: int,
     svg_w: int,
     display_levels: int,
     *,
     state_font_sz: int | None = None,
+    font_scale: float = 1.0,
 ) -> tuple[int, int]:
     """Override header layout fields in the context from _entity_info_context.
 
@@ -69,6 +87,10 @@ def _fix_header_layout(
     row the font sizes and icon geometry must be re-derived from
     ``_compute_metrics(header_h)`` so they match the standard row
     height proportions used by the tile and heading widgets.
+
+    Header text roles resolve through the shared ``resolve_font``
+    API, so the widget's ``fonts`` overrides apply.  The legacy
+    ``state_font_size`` key supplies the value/unit size fallback.
 
     ``ctx["value_text"]`` is truncated in place to fit between
     ``value_x`` and the icon (or the right card inset, when the icon
@@ -86,27 +108,65 @@ def _fix_header_layout(
         state_font_sz: Optional override for the value/unit font
             size in pixels, from the widget's ``state_font_size``
             config key. Falls back to ``m_hdr.font_secondary`` when
-            omitted.
+            omitted, and loses to an explicit ``fonts.value.size`` /
+            ``fonts.unit.size``.
+        font_scale: Display-level ``font_scale`` multiplier applied
+            to derived sizes that have no explicit override.
 
     Returns:
         ``(gx1, gx2)`` — left and right graph area pixel edges.
     """
-    from ...render import _compute_metrics, _load_font
+    from ...render import (
+        _compute_metrics,
+        _font_weight_svg,
+        _load_role_font,
+        resolve_font,
+    )
 
     m_hdr = _compute_metrics(header_h)
     card_style = str(widget.get("card_style", DEFAULT_CARD_STYLE))
     x_off, r_inset, _bar_w = _card_insets(m_hdr, card_style, display_levels)
     lpad = m_hdr.padding if x_off == 0 else 0
     rpad = m_hdr.padding if r_inset == 0 else 0
-    value_unit_font_sz = (
+
+    # Header text roles resolve through the shared API so the widget's
+    # ``fonts`` overrides and the display-level ``font_scale`` apply.
+    # ``state_font_size`` is the legacy fallback for the value/unit
+    # size.
+    value_unit_sz = (
         state_font_sz if state_font_sz is not None else m_hdr.font_secondary
     )
 
-    ctx["name_font_sz"] = m_hdr.font_primary
+    name_font_sz, name_weight = resolve_font(
+        widget,
+        "name",
+        m_hdr.font_primary,
+        FontWeight.MEDIUM,
+        scale=font_scale,
+    )
+    value_font_sz, value_weight = resolve_font(
+        widget,
+        "value",
+        value_unit_sz,
+        FontWeight.REGULAR,
+        scale=font_scale,
+    )
+    unit_font_sz, unit_weight = resolve_font(
+        widget,
+        "unit",
+        value_unit_sz,
+        FontWeight.REGULAR,
+        scale=font_scale,
+    )
+
+    ctx["name_font_sz"] = name_font_sz
+    ctx["name_weight"] = _font_weight_svg(name_weight)
     ctx["name_y"] = header_h // 2
-    ctx["value_font_sz"] = value_unit_font_sz
+    ctx["value_font_sz"] = value_font_sz
+    ctx["value_weight"] = _font_weight_svg(value_weight)
     ctx["value_y"] = header_h // 2
-    ctx["unit_font_sz"] = value_unit_font_sz
+    ctx["unit_font_sz"] = unit_font_sz
+    ctx["unit_weight"] = _font_weight_svg(unit_weight)
     ctx["unit_y"] = header_h // 2
 
     # When the name is shown, value_x must be shifted right past the
@@ -114,7 +174,7 @@ def _fix_header_layout(
     show_name = bool(widget.get("show_name", True))
     name_text_str = str(ctx.get("name_text", ""))
     if show_name and name_text_str:
-        nf = _load_font(m_hdr.font_primary, medium=True)
+        nf = _load_role_font(name_font_sz, name_weight)
         name_w = round(nf.getlength(name_text_str))
         ctx["value_x"] = cast("int", ctx["name_x"]) + name_w + m_hdr.inner_gap
 
@@ -140,8 +200,7 @@ def _fix_header_layout(
     value_text_str = str(ctx.get("value_text", ""))
     unit_text_str = str(ctx.get("unit_text", ""))
     value_x = cast("int", ctx["value_x"])
-    value_bold = bool(ctx["value_bold"])
-    vf = _load_font(value_unit_font_sz, medium=not value_bold, bold=value_bold)
+    vf = _load_role_font(value_font_sz, value_weight)
     if value_text_str:
         value_text_str = _truncate_to_width(
             value_text_str, vf, max(0, right_bound - value_x)
@@ -164,7 +223,7 @@ def _combined_state_text(
     states: dict[str, Any],
     config: DisplayConfig,
     show_state: bool,
-    widget: Widget,
+    widget: GraphWidget,
 ) -> str | None:
     """Build a " / "-joined state string for multi-entity headers.
 
@@ -218,7 +277,7 @@ def _combined_state_text(
 
 def _build_header_context(
     entity_descs: list[dict[str, object]],
-    widget: Widget,
+    widget: GraphWidget,
     config: DisplayConfig,
     states_dict: dict[str, object],
     header_h: int,
@@ -233,10 +292,12 @@ def _build_header_context(
 
     Tries each entity in ``entity_descs`` in order until one has a
     usable state, so the header is never blank when the first
-    configured entity is missing from ``states``.  When more than one
-    entity is configured, the entities' states are concatenated into
-    ``ctx["value_text"]`` before laying out the header, so the
-    (possibly much longer) combined text goes through
+    configured entity is missing from ``states``.  An explicit
+    widget-level ``title`` replaces the header name; when it is
+    empty or missing, the first series' name is used.  When more
+    than one entity is configured, the entities' states are
+    concatenated into ``ctx["value_text"]`` before laying out the
+    header, so the (possibly much longer) combined text goes through
     ``_fix_header_layout``'s icon-overlap truncation rather than the
     original single-entity value.
 
@@ -260,15 +321,20 @@ def _build_header_context(
         edges, or ``None`` when no entity has a usable state.
     """
     ctx = None
+    # An explicit widget-level title replaces the header name for
+    # every entity, so a graph title can differ from the first
+    # series' legend label.  An empty title keeps the historical
+    # behaviour of showing the first series' name.
+    title = str(widget.get("title") or "")
     for desc in entity_descs:
         eid = str(desc["entity"])
         name_override = str(desc.get("name", ""))
-        hw: dict[str, object] = {
-            **widget,
-            "entity": eid,
-            "hide_icon": not show_icon,
-        }
-        if name_override:
+        hw = widget.copy()
+        hw["entity"] = eid
+        hw["hide_icon"] = not show_icon
+        if title:
+            hw["name"] = title
+        elif name_override:
             hw["name"] = name_override
         ctx = _entity_info_context(hw, config, header_h, svg_w, svg_h)
         if ctx is not None:
@@ -295,6 +361,7 @@ def _build_header_context(
         svg_w,
         display_levels,
         state_font_sz=state_font_sz,
+        font_scale=config.get("font_scale", 1.0),
     )
     return ctx, gx1, gx2
 
@@ -457,8 +524,134 @@ def _collect_series_data(
     )
 
 
+def _axis_unit(
+    entity_descs: list[dict[str, object]],
+    states: dict[str, object],
+    widget: GraphWidget,
+    *,
+    secondary: bool,
+) -> str:
+    """Return the unit shown on a value axis.
+
+    The primary axis uses the widget's ``unit`` override when set,
+    otherwise the ``unit_of_measurement`` of the first primary-axis
+    entity.  The secondary axis uses its first entity's unit.
+
+    Args:
+        entity_descs: Normalized entity descriptors.
+        states: States dict for reading entity attributes.
+        widget: Widget config, consulted for the ``unit`` override.
+        secondary: ``True`` for the right-hand axis.
+
+    Returns:
+        Unit string, or ``""`` when none is known.
+    """
+    if not secondary and widget.get("unit") is not None:
+        return str(widget.get("unit"))
+    for desc in entity_descs:
+        is_sec = str(desc.get("y_axis", "primary")) == "secondary"
+        if is_sec != secondary:
+            continue
+        st = states.get(str(desc["entity"]))
+        attrs = (
+            cast("dict[str, Any]", st).get("attributes")
+            if isinstance(st, dict)
+            else None
+        )
+        if isinstance(attrs, dict):
+            return str(attrs.get("unit_of_measurement", ""))
+        return ""
+    return ""
+
+
+def _tick_count(
+    widget: GraphWidget, key: Literal["x_axis_ticks", "y_axis_ticks"]
+) -> int:
+    """Return a validated axis tick count from the widget config.
+
+    The editor limits tick counts to 2-12, but stored configs may
+    hold anything; malformed values fall back to the default of 2
+    and out-of-range values are clamped.
+
+    Args:
+        widget: Widget configuration dict.
+        key: ``"x_axis_ticks"`` or ``"y_axis_ticks"``.
+
+    Returns:
+        Tick count between ``_MIN_AXIS_TICKS`` and
+        ``_MAX_AXIS_TICKS``.
+    """
+    try:
+        count = int(float(widget.get(key, _MIN_AXIS_TICKS)))
+    except (TypeError, ValueError, OverflowError):
+        return _MIN_AXIS_TICKS
+    return min(max(count, _MIN_AXIS_TICKS), _MAX_AXIS_TICKS)
+
+
+def _x_axis_ticks(
+    series: list[dict[str, object]],
+    per_entity_points: list[list[tuple[float, float]]],
+    primary_points: list[tuple[float, float]],
+    is_bar: bool,
+    count: int,
+    gx1: int,
+    gx2: int,
+    font_sz: int,
+    config: DisplayConfig,
+) -> list[dict[str, object]]:
+    """Return the x-axis ticks for the final plot geometry.
+
+    Two ticks (the default) keep the oldest/newest time of the
+    primary series at the plot edges.  Line graphs place round-time
+    ticks using the same time mapping as the series (all entities'
+    timestamps); bar charts label evenly spaced bars of the first
+    series with data at their centres.
+
+    Args:
+        series: Built series dicts (bar mode reads ``bars``).
+        per_entity_points: Data points per entity, same order.
+        primary_points: Points of the series labelled by default.
+        is_bar: ``True`` for bar charts.
+        count: Requested maximum number of ticks.
+        gx1: Plot left edge.
+        gx2: Plot right edge.
+        font_sz: Label font size.
+        config: Display config.
+
+    Returns:
+        List of x tick dicts (see ``axes._time_axis_ticks``).
+    """
+    from ...render import _load_font
+
+    t_first = min(t for t, _ in primary_points)
+    t_last = max(t for t, _ in primary_points)
+    edge = _edge_ticks(t_first, t_last, gx1, gx2, config)
+    if count <= 2:
+        return edge
+    font = _load_font(font_sz)
+    if is_bar:
+        for s, ep in zip(series, per_entity_points, strict=True):
+            bars = s.get("bars")
+            if ep and isinstance(bars, list) and bars:
+                ticks = _bar_axis_ticks(
+                    cast("list[dict[str, object]]", bars),
+                    [t for t, _ in ep],
+                    count,
+                    gx1,
+                    gx2,
+                    font,
+                    config,
+                )
+                return ticks or edge
+        return edge
+    all_ts = [t for ep in per_entity_points for t, _ in ep]
+    return _time_axis_ticks(
+        min(all_ts), max(all_ts), count, gx1, gx2, font, config
+    )
+
+
 def _build_graph_context(
-    widget: Widget,
+    widget: GraphWidget,
     config: DisplayConfig,
 ) -> dict[str, object]:
     """Build Jinja2 template context for the graph widget.
@@ -490,6 +683,8 @@ def _build_graph_context(
             ``entities`` (list of dicts, multi-entity mode;
             takes precedence over ``entity``),
             ``name`` (display name override),
+            ``title`` (header title override; when empty or missing,
+            the first series' name is used),
             ``icon`` (MDI icon name, e.g. ``"mdi:thermometer"``),
             ``unit`` (unit string override),
             ``hours_to_show`` (history window in hours; default 24;
@@ -540,35 +735,48 @@ def _build_graph_context(
             ``show_legend`` (show the legend below the graph for
             multi-entity widgets; default ``True``; has no effect
             for single-entity widgets, which never show a legend),
-            ``state_font_size`` (override the header value/unit font
-            size in pixels; defaults to
+            ``state_font_size`` (legacy override for the header
+            value/unit font size in pixels; defaults to
             ``_compute_metrics(header_h).font_secondary`` when
-            omitted),
+            omitted, and loses to an explicit ``fonts.value.size`` /
+            ``fonts.unit.size``),
             ``graph`` (chart type: ``"line"`` (default) for a line
             graph with polyline/path elements, or ``"bar"`` for a
             bar chart with ``<rect>`` elements; in bar mode
             ``smoothing`` and ``show_fill`` are ignored),
-            ``bold_value`` (render the header value in bold;
-            default ``False``),
+            ``fonts`` (per-role font overrides — a mapping of role
+            name to ``{"size": int, "weight": str}``; roles are
+            ``"name"`` (the header name), ``"value"`` (the header
+            state text), ``"unit"`` (the header unit), and
+            ``"axis"`` (axis, extrema, and legend labels).  An
+            omitted ``size`` keeps the widget's derived size scaled
+            by the display-level ``font_scale``; an explicit
+            ``size`` is absolute.  An omitted ``weight`` keeps the
+            role's default: name ``"medium"``, value, unit, and
+            axis ``"regular"``),
             ``decimals`` (exact number of decimal places to show
             for the header value(s); overrides HA's
             ``display_precision`` and device-class defaults),
             ``card_style``, ``x``, ``w``, ``h``.
         config: Display config with ``width``, ``states``,
-            ``display_levels``, and optionally ``time_format``
-            (``"24"`` or ``"12"``; default ``"24"``).
+            ``display_levels``, ``font_scale``, and optionally
+            ``time_format`` (``"24"`` or ``"12"``; default ``"24"``).
 
     Returns:
         Template context dict consumed by ``graph.svg.j2``.
-        Returns ``{"w": …, "h": …, "has_entity": False,
-        **_color_context()}`` when no entity is present in states.
+        Returns ``_missing_entity_context(w, h)`` when no entity
+        is present in states.
         Full context includes widget dimensions, card style, metrics,
-        colors, icon geometry, header text, series list, ``is_bar``
+        colors, icon geometry, header text (with resolved role font
+        sizes and SVG weight strings), series list, ``is_bar``
         (bool, ``True`` when ``graph="bar"``), ``legend_is_bar``
-        (bool, controls rect vs line legend swatches), and optional
-        axis labels, grid lines, extrema, secondary Y-axis labels,
-        and legend.
+        (bool, controls rect vs line legend swatches),
+        ``axis_font_weight`` (SVG weight for axis/extrema/legend
+        labels), and optional axis labels, grid lines, extrema,
+        secondary Y-axis labels, and legend.
     """
+    from ...render import _font_weight_svg
+
     x = widget.get("x", PADDING)
     svg_w = _widget_dim(widget, "w", config["width"] - x)
 
@@ -594,6 +802,7 @@ def _build_graph_context(
     show_icon: bool = bool(widget.get("show_icon", True))
     show_legend: bool = bool(widget.get("show_legend", True))
     display_levels = config.get("display_levels", 16)
+    font_scale: float = config.get("font_scale", 1.0)
     # "line" (default) renders polyline/path; "bar" renders <rect>
     # elements.  smoothing and show_fill are ignored in bar mode.
     graph_type: str = str(widget.get("graph", "line"))
@@ -628,12 +837,7 @@ def _build_graph_context(
     # --- Normalize entity list ---
     entity_descs = _normalize_entities(widget)
     if not entity_descs:
-        return {
-            "w": svg_w,
-            "h": svg_h,
-            "has_entity": False,
-            **_color_context(),
-        }
+        return _missing_entity_context(svg_w, svg_h)
 
     states_dict: dict[str, object] = config.get("states", {})
 
@@ -652,12 +856,7 @@ def _build_graph_context(
         show_state=show_state,
     )
     if header_result is None:
-        return {
-            "w": svg_w,
-            "h": svg_h,
-            "has_entity": False,
-            **_color_context(),
-        }
+        return _missing_entity_context(svg_w, svg_h)
     ctx, gx1, gx2 = header_result
 
     # Stroke width: user-configured, widened on 2-level displays.
@@ -693,113 +892,115 @@ def _build_graph_context(
     has_any_data = series_data.has_any_data
     primary_points = series_data.primary_points
 
-    # Label / grid / extrema context — populated inside data guard.
-    label_font_sz = 0
-    y_label_x = gx1
-    y_min_str = ""
-    y_max_str = ""
-    x_oldest_str = ""
-    x_newest_str = ""
-    x_label_y = gy2
-    grid_y_top = gy1
-    grid_y_bot = gy2
-    show_labels_ctx = False
-    show_grid = False
+    # --- Axis options ---
+    x_axis_ticks = _tick_count(widget, "x_axis_ticks")
+    y_axis_ticks = _tick_count(widget, "y_axis_ticks")
+    x_tick_marks = bool(widget.get("x_axis_tick_marks", False))
+    y_tick_marks = bool(widget.get("y_axis_tick_marks", False))
+    x_axis_grid = bool(widget.get("x_axis_grid", False))
+    y_axis_grid = bool(widget.get("y_axis_grid", False))
+    y_axis_unit = bool(widget.get("y_axis_unit", False))
+
+    # Axis labels, extrema, and the legend all render with the shared
+    # ``axis`` role, resolved once from the widget so a
+    # ``fonts.axis`` override and the display-level ``font_scale``
+    # reach every one of them.  The default size is proportional to
+    # the full graph allocation before any band is reserved.
+    font_sz, axis_weight = _axis_font(widget, gy2 - gy1, font_scale)
+    label_gap = font_sz // 2
+    tick_len = max(3, font_sz // 3)
+    show_labels_ctx = bool(primary_points and show_labels)
+    label_font_sz = font_sz if show_labels_ctx else 0
+
+    # --- Bottom bands, reserved bottom-up ---
+    # Each band is cut from the bottom of the remaining area, giving
+    # the top-to-bottom order: plot, x-axis labels, extrema, legend.
+    # Band heights depend only on the font size, so the plot height
+    # is final before the Y-axis gutters (which need it to fit their
+    # labels) narrow the plot horizontally.
+    multi_entity = len(entity_descs) > 1
+    show_legend_ctx = multi_entity and has_any_data and show_legend
+    legend_bottom = gy2
+    if show_legend_ctx:
+        gy2 -= _legend_band_height(font_sz)
+
     extrema_font_sz = 0
     extrema_min_str = ""
     extrema_max_str = ""
     extrema_y = gy2
     show_extrema_ctx = False
+    if primary_points and show_extrema:
+        new_gy2, ex_y, ex_min, ex_max = _extrema_geometry(
+            primary_points, font_sz, gy2, config
+        )
+        # Skip the band when it would leave no room for the plot.
+        if new_gy2 > gy1:
+            gy2, extrema_y = new_gy2, ex_y
+            extrema_min_str, extrema_max_str = ex_min, ex_max
+            extrema_font_sz = font_sz
+            show_extrema_ctx = True
 
-    multi_entity = len(entity_descs) > 1
-    show_legend_ctx = multi_entity and has_any_data and show_legend
-    # Use pre-adjustment height for font sizing so it is proportional
-    # to the widget's total graph allocation.  Labels, extrema and
-    # legend share this size.
-    graph_h = gy2 - gy1
-    band_font_sz = max(10, round(graph_h * 0.06))
-    # Bottom edges of the legend and extrema bands, set below.
-    legend_bottom = gy2
-    extrema_bottom = gy2
+    show_x_labels = False
+    x_label_y = gy2
+    if show_labels_ctx and gy2 - font_sz - label_gap > gy1:
+        gy2 -= font_sz + label_gap
+        # Hanging baseline half a line below the plot; tick marks
+        # (tick_len <= label_gap) fit in the gap above the text.
+        x_label_y = gy2 + label_gap
+        show_x_labels = True
 
-    if primary_points:
-        # Bands below the plot, top to bottom: x-axis labels, extrema,
-        # legend.  Each band is cut from the bottom of the remaining
-        # area, so the legend and extrema bands are reserved first and
-        # the x-axis labels end up directly under the plot.
-        if show_legend_ctx:
-            gy2 -= band_font_sz + band_font_sz // 2
-        extrema_bottom = gy2
-        if show_extrema:
-            gy2 -= band_font_sz + band_font_sz // 2
+    # --- Y-axis ticks and label gutters (shift gx1 / gx2 inward) ---
+    show_secondary_labels = False
+    y_label_x = gx1
+    y2_label_right_x = gx2
+    y_ticks: list[dict[str, object]] = []
+    y2_ticks: list[dict[str, object]] = []
+    if show_labels_ctx:
+        from ...render import _load_role_font
 
-        if show_labels:
-            (
-                gx1,
-                gy2,
-                y_label_x,
-                x_label_y,
-                label_font_sz,
-                y_min_str,
-                y_max_str,
-                x_oldest_str,
-                x_newest_str,
-            ) = _label_geometry(
-                primary_points,
-                prim_y_min,
-                prim_y_max,
-                gx1,
+        label_font = _load_role_font(font_sz, axis_weight)
+        mark_w = tick_len if y_tick_marks else 0
+        y_ticks = _value_axis_ticks(
+            prim_y_min,
+            prim_y_max,
+            y_axis_ticks,
+            _axis_unit(entity_descs, states_dict, widget, secondary=False)
+            if y_axis_unit
+            else "",
+            gy1,
+            gy2,
+            font_sz,
+            config,
+        )
+        gx1 += (
+            max(round(label_font.getlength(str(t["label"]))) for t in y_ticks)
+            + label_gap
+            + mark_w
+        )
+        if has_secondary:
+            y2_ticks = _value_axis_ticks(
+                sec_y_min,
+                sec_y_max,
+                y_axis_ticks,
+                _axis_unit(entity_descs, states_dict, widget, secondary=True)
+                if y_axis_unit
+                else "",
                 gy1,
                 gy2,
+                font_sz,
                 config,
-                graph_h,
             )
-            show_labels_ctx = True
-
-        if show_extrema:
-            (
-                _,
-                extrema_y,
-                extrema_font_sz,
-                extrema_min_str,
-                extrema_max_str,
-                show_extrema_ctx,
-            ) = _extrema_geometry(
-                primary_points, band_font_sz, extrema_bottom, config, graph_h
+            gx2 -= (
+                max(
+                    round(label_font.getlength(str(t["label"])))
+                    for t in y2_ticks
+                )
+                + label_gap
+                + mark_w
             )
+            show_secondary_labels = True
 
-        # Grid lines at the final graph-area top and bottom edges.
-        grid_y_top = gy1
-        grid_y_bot = gy2
-        # Suppress fine gray lines on 2-level (B&W) displays.
-        show_grid = show_labels_ctx and display_levels > 2
-
-    # --- Secondary Y-axis labels (shifts gx2 inward) ---
-    show_secondary_labels = False
-    y2_label_right_x = gx2
-    y2_min_str = ""
-    y2_max_str = ""
-    y2_min_label_y = gy2
-    y2_max_label_y = gy1
-    # label_font_sz stays 0 when show_labels is True but primary
-    # data is empty — _secondary_label_geometry needs a positive font
-    # size, so the > 0 guard is not redundant with show_labels.
-    if has_secondary and show_labels and label_font_sz > 0:
-        (
-            gx2,
-            y2_label_right_x,
-            y2_min_str,
-            y2_max_str,
-        ) = _secondary_label_geometry(
-            sec_y_min, sec_y_max, gx2, label_font_sz, config
-        )
-        show_secondary_labels = True
-        y2_min_label_y = gy2
-        y2_max_label_y = gy1
-
-    # --- Legend (shown when >1 entity configured) ---
-    # Its band was reserved above; only the entries are laid out here,
-    # once gx1/gx2 account for the Y-axis labels.
+    # --- Legend entries (need the final plot width) ---
     legend_y = legend_bottom
     legend_entries: list[dict[str, object]] = []
     if show_legend_ctx:
@@ -810,10 +1011,17 @@ def _build_graph_context(
             gx1,
             gx2,
             legend_bottom,
-            band_font_sz,
-            graph_h,
+            font_sz,
+            legend_bottom - gy1,
             bar_fills=bar_fills_legend,
+            weight=axis_weight,
         )
+
+    # Classic grid lines at the plot's top and bottom edges.
+    # Suppressed on 2-level (B&W) displays.
+    grid_y_top = gy1
+    grid_y_bot = gy2
+    show_grid = show_labels_ctx and display_levels > 2
 
     # --- Build series list ---
     if is_bar:
@@ -859,25 +1067,90 @@ def _build_graph_context(
             display_levels=display_levels,
         )
 
+    # --- X-axis ticks (need the final series geometry) ---
+    x_ticks: list[dict[str, object]] = []
+    if show_x_labels:
+        x_ticks = _x_axis_ticks(
+            series,
+            per_entity_points,
+            primary_points,
+            is_bar,
+            x_axis_ticks,
+            gx1,
+            gx2,
+            font_sz,
+            config,
+        )
+
+    # --- Tick marks and grid lines ---
+    tick_marks: list[dict[str, object]] = []
+    grid_lines: list[dict[str, object]] = []
+    for t in y_ticks:
+        ty = t["y"]
+        if y_tick_marks:
+            tick_marks.append(
+                {"x1": gx1 - tick_len, "y1": ty, "x2": gx1, "y2": ty}
+            )
+        # The edge borders already draw a line at the plot's top and
+        # bottom, so skip tick grid lines that would coincide.
+        if y_axis_grid and not (show_grid and ty in (gy1, gy2)):
+            grid_lines.append({"x1": gx1, "y1": ty, "x2": gx2, "y2": ty})
+    if y_tick_marks:
+        for t in y2_ticks:
+            ty = t["y"]
+            tick_marks.append(
+                {"x1": gx2, "y1": ty, "x2": gx2 + tick_len, "y2": ty}
+            )
+    for t in x_ticks:
+        tx = t["x"]
+        if x_tick_marks:
+            tick_marks.append(
+                {"x1": tx, "y1": gy2, "x2": tx, "y2": gy2 + tick_len}
+            )
+        if x_axis_grid:
+            grid_lines.append({"x1": tx, "y1": gy1, "x2": tx, "y2": gy2})
+    grid_stroke_w = max(1, graph_stroke_w // 2)
+    # Light gray dithers into noise on 2-level displays, so grid lines
+    # are drawn dotted in black there instead.
+    two_level = display_levels <= 2
+    grid_line_color = color_to_hex(
+        COLOR_BLACK if two_level else COLOR_LIGHT_GRAY
+    )
+    grid_line_dash = (
+        f"{grid_stroke_w} {grid_stroke_w * 3}" if two_level else ""
+    )
+
     return {
         **ctx,
         "has_graph": has_any_data,
         "series": series,
         "graph_stroke_w": graph_stroke_w,
-        "grid_stroke_w": max(1, graph_stroke_w // 2),
+        "grid_stroke_w": grid_stroke_w,
         "hide_state": not show_state,
         "show_name": show_name,
         # Primary axis labels.
         "show_labels": show_labels_ctx,
         "label_font_sz": label_font_sz,
+        # Axis, extrema, and legend labels share one resolved weight.
+        "axis_font_weight": _font_weight_svg(axis_weight),
         "y_label_x": y_label_x,
-        "y_min_str": y_min_str,
-        "y_max_str": y_max_str,
+        # Legacy min/max and oldest/newest strings (first and last
+        # tick) kept for callers that read them directly.
+        "y_min_str": y_ticks[0]["label"] if y_ticks else "",
+        "y_max_str": y_ticks[-1]["label"] if y_ticks else "",
         "y_min_label_y": gy2,
         "y_max_label_y": gy1,
-        "x_oldest_str": x_oldest_str,
-        "x_newest_str": x_newest_str,
+        "x_oldest_str": x_ticks[0]["label"] if x_ticks else "",
+        "x_newest_str": x_ticks[-1]["label"] if x_ticks else "",
         "x_label_y": x_label_y,
+        # Tick lists: dicts with position, label and text placement.
+        "y_ticks": y_ticks,
+        "y2_ticks": y2_ticks,
+        "x_ticks": x_ticks,
+        "tick_marks": tick_marks,
+        "grid_lines": grid_lines,
+        "grid_line_color": grid_line_color,
+        "grid_line_dash": grid_line_dash,
         # gx1 is the data area left (shifted right past y-axis labels);
         # gx2 is the right content edge.  Grid lines and x-axis labels
         # intentionally span the data area only, not the label zone.
@@ -898,10 +1171,10 @@ def _build_graph_context(
         # Secondary Y-axis labels.
         "show_secondary_labels": show_secondary_labels,
         "y2_label_right_x": y2_label_right_x,
-        "y2_min_str": y2_min_str,
-        "y2_max_str": y2_max_str,
-        "y2_min_label_y": y2_min_label_y,
-        "y2_max_label_y": y2_max_label_y,
+        "y2_min_str": y2_ticks[0]["label"] if y2_ticks else "",
+        "y2_max_str": y2_ticks[-1]["label"] if y2_ticks else "",
+        "y2_min_label_y": gy2,
+        "y2_max_label_y": gy1,
         # Legend.
         "show_legend": show_legend_ctx,
         "legend_y": legend_y,

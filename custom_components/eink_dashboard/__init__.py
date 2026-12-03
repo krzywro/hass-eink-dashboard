@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime as dt
+import hashlib
 import json
 import logging
 from datetime import timedelta
@@ -28,12 +31,14 @@ import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.icon import async_get_icons
 from homeassistant.helpers.translation import async_get_translations
+from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -43,25 +48,40 @@ if TYPE_CHECKING:
 
 from .battery import resolve_battery_level
 from .const import (
+    DEFAULT_BLACK_DIVIDERS,
+    DEFAULT_BLACK_TEXT,
     DEFAULT_DISPLAY_LEVELS,
+    DEFAULT_DITHER_ALGORITHM,
     DEFAULT_EXPOSURE,
     DEFAULT_HEIGHT,
+    DEFAULT_MEASURED_PALETTE,
+    DEFAULT_OPTIMIZE,
+    DEFAULT_PIXEL_FONTS,
     DEFAULT_SATURATION,
     DEFAULT_USE_SYSTEM_FONTS,
     DEFAULT_WIDTH,
-    DEVICE_PRESETS,
     DOMAIN,
     DateFormat,
+    DisplayConfig,
     NumberFormat,
     TimeFormat,
     WidgetType,
     default_list_row_height,
+    resolve_device_preset,
     resolve_display,
+    resolve_font_family,
+    resolve_pixel_font_max_scale,
+)
+from .data import (
+    EinkDashboardConfigEntry,
+    EinkDashboardRuntimeData,
+    get_loaded_entry,
 )
 from .entity_icons import async_enrich_heading_icons
 from .http import EinkLayoutView, EinkPublicImageView
 from .store import EinkDashboardStore
 from .svg_render import render_widget_svg
+from .widgets.week_calendar import week_calendar_entity_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,16 +101,14 @@ def _area_name(hass: HomeAssistant, area_id: str | None) -> str | None:
 
 def _register_device(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Create or update the HA device registry entry for this config entry."""
-    preset = DEVICE_PRESETS.get(entry.options.get("device_model", "custom"))
+    preset = resolve_device_preset(entry.options)
     device_reg = dr.async_get(hass)
     device_reg.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.entry_id)},
         name=entry.title,
-        manufacturer=(
-            preset.manufacturer if preset and preset.manufacturer else None
-        ),
-        model=preset.label if preset else "Custom",
+        manufacturer=preset.manufacturer or None,
+        model=preset.label,
         suggested_area=_area_name(hass, entry.options.get("area_id")),
     )
 
@@ -266,36 +284,124 @@ async def _async_get_weather_labels(
     return {"apparent_temperature": label} if label else {}
 
 
+def build_display_config(
+    options: Mapping[str, Any],
+    states: dict[str, Any],
+    *,
+    number_format: str,
+    language: str,
+    first_weekday: str,
+    date_format: str,
+    time_format: str,
+    time_zone: str,
+    battery_entity_id: str | None = None,
+    battery_sensor: Any = None,
+    weather_labels: dict[str, str] | None = None,
+    for_png: bool = False,
+) -> DisplayConfig:
+    """Build a DisplayConfig from resolved options, states and locale.
+
+    Single source of truth for assembling the dict consumed by
+    ``render_widget_svg()`` (SVG widget preview) and, when
+    ``for_png`` is set, by ``render_dashboard()`` (full PNG
+    rasterisation, which additionally needs rotation and e-ink
+    optimisation settings that the SVG preview path never applies).
+
+    Args:
+        options: Config entry options.
+        states: Snapshot of all HA entity states, already enriched
+            with icons, display precision, and any forecast/history/
+            calendar data the configured widgets need.
+        number_format: Resolved locale number format.
+        language: Resolved locale language.
+        first_weekday: Resolved locale first weekday.
+        date_format: Resolved locale date format.
+        time_format: Resolved locale time format.
+        time_zone: HA's configured IANA time zone name.
+        battery_entity_id: Entity ID configured as the device's
+            battery source, or None when not configured.
+        battery_sensor: The internal EinkDashboardBatterySensor, or
+            None when not registered.
+        weather_labels: Translated weather labels from Home
+            Assistant's catalog (see ``_async_get_weather_labels``).
+        for_png: Whether to include the rasterisation-only keys
+            (``rotation``, ``optimize``, ``exposure``, ``saturation``,
+            ``dither_algorithm``, ``measured_palette``) needed by
+            ``render_dashboard()``.
+
+    Returns:
+        A DisplayConfig dict.
+    """
+    config: DisplayConfig = {
+        "width": options.get("width", DEFAULT_WIDTH),
+        "height": options.get("height", DEFAULT_HEIGHT),
+        "row_height": default_list_row_height(options),
+        "display_levels": options.get(
+            "display_levels", DEFAULT_DISPLAY_LEVELS
+        ),
+        "color_scheme": options.get("color_scheme"),
+        "font_family": resolve_font_family(options),
+        "black_text": options.get("black_text", DEFAULT_BLACK_TEXT),
+        "black_dividers": options.get(
+            "black_dividers", DEFAULT_BLACK_DIVIDERS
+        ),
+        "pixel_fonts": options.get("pixel_fonts", DEFAULT_PIXEL_FONTS),
+        "pixel_font_max_scale": resolve_pixel_font_max_scale(options),
+        "font_dir": options.get("font_dir", ""),
+        "use_system_fonts": options.get(
+            "use_system_fonts", DEFAULT_USE_SYSTEM_FONTS
+        ),
+        "number_format": number_format,
+        "language": language,
+        "first_weekday": first_weekday,
+        "date_format": date_format,
+        "time_format": time_format,
+        "time_zone": time_zone,
+        "weather_labels": weather_labels or {},
+        "states": states,
+    }
+    if for_png:
+        config["rotation"] = options.get("rotation", 0)
+        config["optimize"] = options.get("optimize", DEFAULT_OPTIMIZE)
+        config["exposure"] = options.get("exposure", DEFAULT_EXPOSURE)
+        config["saturation"] = options.get("saturation", DEFAULT_SATURATION)
+        config["dither_algorithm"] = options.get(
+            "dither_algorithm", DEFAULT_DITHER_ALGORITHM
+        )
+        config["measured_palette"] = options.get(
+            "measured_palette", DEFAULT_MEASURED_PALETTE
+        )
+    level, is_charging = resolve_battery_level(
+        battery_entity_id, states, battery_sensor
+    )
+    if level is not None:
+        config["device_battery_level"] = level
+        config["device_battery_charging"] = is_charging
+    return config
+
+
 async def _build_display_config(
     hass: HomeAssistant,
-    entry_id: str,
+    entry: EinkDashboardConfigEntry,
     widgets: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+) -> DisplayConfig:
     """Build a DisplayConfig for rendering a widget preview.
 
-    Snapshots current HA entity states, reads display dimensions from
-    the config entry options, and reads the owner's locale preferences
-    via :func:`_async_get_locale`.  Caller must ensure
-    ``entry_id`` exists in ``hass.data[DOMAIN]``.
+    Snapshots current HA entity states, enriches them with icons and
+    display precision, reads the owner's locale preferences via
+    :func:`_async_get_locale`, and delegates the rest to
+    :func:`build_display_config`.
 
     Args:
         hass: Home Assistant instance.
-        entry_id: Config entry ID present in ``hass.data[DOMAIN]``.
+        entry: Config entry with its runtime data already set up.
         widgets: Widgets being previewed, including unsaved edits. When
             omitted, use the entry's stored widgets.
 
     Returns:
-        Dict with ``width``, ``height``, ``row_height``,
-        ``display_levels``, ``font_dir``, ``use_system_fonts``,
-        ``number_format``, ``language``, ``first_weekday``,
-        ``date_format``, ``time_format``, ``time_zone``,
-        ``weather_labels``, ``states``, and (when
-        battery data is available) ``device_battery_level`` and
-        ``device_battery_charging`` keys suitable for
-        ``render_widget_svg()``.
+        A DisplayConfig dict suitable for ``render_widget_svg()``.
     """
-    entry_data = hass.data[DOMAIN][entry_id]
-    entry = entry_data["entry"]
+    data = entry.runtime_data
     states: dict[str, Any] = {}
     for state in hass.states.async_all():
         states[state.entity_id] = {
@@ -308,7 +414,7 @@ async def _build_display_config(
         }
     await async_enrich_heading_icons(
         hass,
-        widgets if widgets is not None else entry_data.get("widgets", []),
+        widgets if widgets is not None else data.widgets,
         states,
     )
     await _enrich_entity_icons(hass, states)
@@ -320,36 +426,19 @@ async def _build_display_config(
         date_format,
         time_format,
     ) = await _async_get_locale(hass, entry.options)
-    config: dict[str, Any] = {
-        "width": entry.options.get("width", DEFAULT_WIDTH),
-        "height": entry.options.get("height", DEFAULT_HEIGHT),
-        "row_height": default_list_row_height(entry.options),
-        "display_levels": entry.options.get(
-            "display_levels", DEFAULT_DISPLAY_LEVELS
-        ),
-        "color_scheme": entry.options.get("color_scheme"),
-        "font_dir": entry.options.get("font_dir", ""),
-        "use_system_fonts": entry.options.get(
-            "use_system_fonts", DEFAULT_USE_SYSTEM_FONTS
-        ),
-        "number_format": number_format,
-        "language": language,
-        "first_weekday": first_weekday,
-        "date_format": date_format,
-        "time_format": time_format,
-        "time_zone": _ha_time_zone(hass),
-        "weather_labels": await _async_get_weather_labels(hass, language),
-        "states": states,
-    }
-    level, is_charging = resolve_battery_level(
-        entry.options.get("battery_entity_id"),
+    return build_display_config(
+        entry.options,
         states,
-        entry_data.get("battery_sensor"),
+        number_format=number_format,
+        language=language,
+        first_weekday=first_weekday,
+        date_format=date_format,
+        time_format=time_format,
+        time_zone=_ha_time_zone(hass),
+        battery_entity_id=entry.options.get("battery_entity_id"),
+        battery_sensor=data.battery_sensor,
+        weather_labels=await _async_get_weather_labels(hass, language),
     )
-    if level is not None:
-        config["device_battery_level"] = level
-        config["device_battery_charging"] = is_charging
-    return config
 
 
 async def _enrich_entity_icons(
@@ -488,7 +577,8 @@ async def _fetch_forecasts(
     for w in widgets:
         # WidgetType is a StrEnum: wire-format strings compare equal.
         eid = w.get("entity", "")
-        if not eid or eid not in states:
+        # Week calendar widgets store a list of IDs, which is unhashable.
+        if not isinstance(eid, str) or not eid or eid not in states:
             continue
         if w.get("type") == WidgetType.WEATHER:
             weather_entities.add(eid)
@@ -650,6 +740,144 @@ async def _fetch_history(
             states[entity_id]["history"] = entries
 
 
+async def _get_calendar_events(
+    hass: HomeAssistant,
+    entity_id: str,
+    start: dt.datetime,
+    end: dt.datetime,
+    label: str,
+    level: int,
+) -> list[dict[str, Any]] | None:
+    """Return a calendar's events between two times, sorted by start.
+
+    Only the service call is guarded, so a bug in the processing of its
+    result is not swallowed.
+
+    Args:
+        hass: Home Assistant instance.
+        entity_id: Calendar entity ID.
+        start: Start of the window.
+        end: End of the window.
+        label: What is fetched, for the log message.
+        level: Log level used when the call fails.
+
+    Returns:
+        The events, or ``None`` if the call failed or returned nothing.
+    """
+    try:
+        result = await hass.services.async_call(
+            "calendar",
+            "get_events",
+            {
+                "entity_id": entity_id,
+                "start_date_time": start.isoformat(),
+                "end_date_time": end.isoformat(),
+            },
+            blocking=True,
+            return_response=True,
+        )
+    except HomeAssistantError as err:
+        _LOGGER.log(
+            level, "Could not fetch %s for %s: %s", label, entity_id, err
+        )
+        return None
+    except Exception:  # noqa: BLE001
+        # Calendar integrations call third-party libraries that raise
+        # arbitrary errors; one failing calendar must not blank the
+        # others, but keep the traceback for diagnosis.
+        _LOGGER.log(
+            level,
+            "Could not fetch %s for %s",
+            label,
+            entity_id,
+            exc_info=True,
+        )
+        return None
+    if not isinstance(result, dict):
+        return None
+    entity_data = result.get(entity_id)
+    raw = entity_data.get("events") if isinstance(entity_data, dict) else None
+    events: list[dict[str, Any]] = cast(
+        "list[dict[str, Any]]", raw if isinstance(raw, list) else []
+    )
+    # calendar.get_events returns events in backend order (CalDAV puts
+    # recurring occurrences first), so sort by start before a widget
+    # truncates to max_events.  ISO strings sort chronologically; an
+    # all-day "YYYY-MM-DD" sorts before timed events on the same day.
+    events.sort(key=lambda e: str(e.get("start", "")))
+    return events
+
+
+async def _fetch_week_calendar_events(
+    hass: HomeAssistant,
+    widgets: list[dict[str, Any]],
+    states: dict[str, Any],
+) -> None:
+    """Fetch a full week of events for week-calendar widgets.
+
+    The week view needs events from the start of the displayed week,
+    which depends on the first weekday and so can begin up to six
+    days before today.  The fetcher does not know the first weekday,
+    so it requests the widest window any week containing today can
+    span (local midnight six days ago until local midnight seven
+    days ahead) and lets the widget context builder pick the days it
+    shows.  Results go to ``attributes["week_events"]`` so a regular
+    calendar widget on the same entity keeps its own ``events`` list.
+
+    Args:
+        hass: Home Assistant instance.
+        widgets: Widget dicts to scan for week-calendar entity IDs.
+        states: Mutable states dict; events are injected in-place
+            under ``states[entity_id]["attributes"]["week_events"]``.
+    """
+    entity_ids = {
+        eid
+        for w in widgets
+        if w.get("type") == WidgetType.WEEK_CALENDAR
+        for eid in week_calendar_entity_ids(w)
+    }
+    if not entity_ids:
+        return
+
+    tz_name = _ha_time_zone(hass)
+    tz: dt.tzinfo = dt.UTC
+    if tz_name:
+        with contextlib.suppress(ValueError):
+            tz = await dt_util.async_get_time_zone(tz_name) or dt.UTC
+    today = dt.datetime.now(tz).date()
+    start_dt = dt.datetime.combine(
+        today - timedelta(days=6), dt.time.min, tzinfo=tz
+    )
+    end_dt = dt.datetime.combine(
+        today + timedelta(days=7), dt.time.min, tzinfo=tz
+    )
+
+    async def fetch(entity_id: str) -> None:
+        """Fetch one calendar's week into its state."""
+        events = await _get_calendar_events(
+            hass,
+            entity_id,
+            start_dt,
+            end_dt,
+            "week calendar events",
+            logging.WARNING,
+        )
+        if events is not None:
+            states[entity_id]["attributes"]["week_events"] = events
+
+    known: list[str] = []
+    for entity_id in sorted(entity_ids):
+        if entity_id in states:
+            known.append(entity_id)
+        else:
+            _LOGGER.warning(
+                "Calendar entity %r is not in the states snapshot; "
+                "the week calendar will render blank.",
+                entity_id,
+            )
+    await asyncio.gather(*(fetch(entity_id) for entity_id in known))
+
+
 async def _fetch_calendar_events(
     hass: HomeAssistant,
     widgets: list[dict[str, Any]],
@@ -699,41 +927,23 @@ async def _fetch_calendar_events(
         return
 
     now = dt.datetime.now(dt.UTC)
-    for entity_id, days in calendar_entities.items():
-        end_dt = now + timedelta(days=days)
-        try:
-            result = await hass.services.async_call(
-                "calendar",
-                "get_events",
-                {
-                    "entity_id": entity_id,
-                    "start_date_time": now.isoformat(),
-                    "end_date_time": end_dt.isoformat(),
-                },
-                blocking=True,
-                return_response=True,
-            )
-            if result is None:
-                continue
-            entity_data = result.get(entity_id)
-            raw = (
-                entity_data.get("events")
-                if isinstance(entity_data, dict)
-                else None
-            )
-            events: list[dict[str, Any]] = cast(
-                "list[dict[str, Any]]",
-                raw if isinstance(raw, list) else [],
-            )
-            # calendar.get_events returns events in backend order
-            # (CalDAV puts recurring occurrences first), so sort by
-            # start before the widget truncates to max_events.  ISO
-            # strings sort chronologically; an all-day "YYYY-MM-DD"
-            # sorts before timed events on the same day.
-            events.sort(key=lambda e: str(e.get("start", "")))
+
+    async def fetch(entity_id: str, days: int) -> None:
+        """Fetch one calendar's upcoming events into its state."""
+        events = await _get_calendar_events(
+            hass,
+            entity_id,
+            now,
+            now + timedelta(days=days),
+            "calendar events",
+            logging.DEBUG,
+        )
+        if events is not None:
             states[entity_id]["attributes"]["events"] = events
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Could not fetch calendar events for %s", entity_id)
+
+    await asyncio.gather(
+        *(fetch(eid, days) for eid, days in calendar_entities.items())
+    )
 
 
 @websocket_api.websocket_command(
@@ -764,8 +974,8 @@ async def ws_render_widget(
             (dict) override.
     """
     entry_id = msg["entry_id"]
-    entry_data = hass.data.get(DOMAIN, {}).get(entry_id)
-    if entry_data is None:
+    entry = get_loaded_entry(hass, entry_id)
+    if entry is None:
         connection.send_error(
             msg["id"],
             websocket_api.ERR_NOT_FOUND,
@@ -775,7 +985,7 @@ async def ws_render_widget(
 
     widget = msg.get("widget")
     if widget is None:
-        widgets = list(entry_data["widgets"])
+        widgets = list(entry.runtime_data.widgets)
         idx = msg["widget_index"]
         if idx < 0 or idx >= len(widgets):
             connection.send_error(
@@ -785,10 +995,11 @@ async def ws_render_widget(
             )
             return
         widget = widgets[idx]
-    config = await _build_display_config(hass, entry_id, [widget])
+    config = await _build_display_config(hass, entry, [widget])
     await _fetch_forecasts(hass, [widget], config["states"])
     await _fetch_history(hass, [widget], config["states"])
     await _fetch_calendar_events(hass, [widget], config["states"])
+    await _fetch_week_calendar_events(hass, [widget], config["states"])
     try:
         svg = await hass.async_add_executor_job(
             render_widget_svg, widget, config
@@ -841,8 +1052,8 @@ async def ws_render_widgets(
             and an optional ``widgets`` (list) override.
     """
     entry_id = msg["entry_id"]
-    entry_data = hass.data.get(DOMAIN, {}).get(entry_id)
-    if entry_data is None:
+    entry = get_loaded_entry(hass, entry_id)
+    if entry is None:
         connection.send_error(
             msg["id"],
             websocket_api.ERR_NOT_FOUND,
@@ -850,11 +1061,12 @@ async def ws_render_widgets(
         )
         return
 
-    widgets = msg.get("widgets") or list(entry_data["widgets"])
-    config = await _build_display_config(hass, entry_id, widgets)
+    widgets = msg.get("widgets") or list(entry.runtime_data.widgets)
+    config = await _build_display_config(hass, entry, widgets)
     await _fetch_forecasts(hass, widgets, config["states"])
     await _fetch_history(hass, widgets, config["states"])
     await _fetch_calendar_events(hass, widgets, config["states"])
+    await _fetch_week_calendar_events(hass, widgets, config["states"])
 
     # Render all widgets in a single executor job: render_widget_svg
     # is CPU-bound (Jinja2 + resvg), and one thread per widget would
@@ -892,10 +1104,35 @@ _MANIFEST = json.loads(
 _VERSION = _MANIFEST["version"]
 
 
+def _frontend_asset_version() -> str:
+    """Return the cache-busting token for the compiled frontend bundle.
+
+    The card and editor modules are served from fixed URLs and the
+    browser caches them by URL, so a redeployed bundle would otherwise
+    keep serving the previous copy until the user hard-reloads.  The
+    card passes its own ``?v=`` on to the editor it loads, so hashing
+    the compiled assets here makes that token change whenever the
+    bundle changes — which is what actually invalidates the cache.
+    Tying the token to ``manifest.json`` alone is not enough: the
+    version rarely changes between deploys.
+
+    Returns:
+        ``"<manifest version>.<12 hex chars>"``, or just the manifest
+        version when no compiled bundle is present (e.g. in tests).
+    """
+    assets = sorted(_FRONTEND_DIR.glob("*.js"))
+    if not assets:
+        return _VERSION
+    digest = hashlib.sha256()
+    for path in assets:
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return f"{_VERSION}.{digest.hexdigest()[:12]}"
+
+
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     """Register HTTP views and static paths for the integration."""
     _LOGGER.debug("async_setup: registering HTTP views and static paths")
-    hass.data.setdefault(DOMAIN, {})
 
     hass.http.register_view(EinkPublicImageView())
     hass.http.register_view(EinkLayoutView())
@@ -918,9 +1155,10 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             ),
         ]
     )
+    asset_version = await hass.async_add_executor_job(_frontend_asset_version)
     add_extra_js_url(
         hass,
-        f"/eink_dashboard/frontend/eink-dashboard-card.js?v={_VERSION}",
+        f"/eink_dashboard/frontend/eink-dashboard-card.js?v={asset_version}",
     )
     websocket_api.async_register_command(hass, ws_render_widget)
     websocket_api.async_register_command(hass, ws_render_widgets)
@@ -1011,7 +1249,9 @@ async def async_migrate_entry(
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(
+    hass: HomeAssistant, entry: EinkDashboardConfigEntry
+) -> bool:
     """Load persisted widgets and forward setup to the image platform."""
     _LOGGER.debug(
         "async_setup_entry: entry_id=%s title=%r", entry.entry_id, entry.title
@@ -1023,11 +1263,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         len(widgets),
         entry.entry_id,
     )
-    hass.data[DOMAIN][entry.entry_id] = {
-        "store": store,
-        "widgets": widgets,
-        "entry": entry,
-    }
+    entry.runtime_data = EinkDashboardRuntimeData(
+        store=store,
+        widgets=widgets,
+    )
 
     _register_device(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -1039,11 +1278,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload platforms and clean up runtime data for the entry."""
+async def async_unload_entry(
+    hass: HomeAssistant, entry: EinkDashboardConfigEntry
+) -> bool:
+    """Unload platforms for the entry.
+
+    HA core deletes ``entry.runtime_data`` automatically once this
+    returns successfully.
+    """
     _LOGGER.debug("async_unload_entry: %s", entry.entry_id)
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
     _LOGGER.debug("async_unload_entry: %s ok=%s", entry.entry_id, ok)
     return ok

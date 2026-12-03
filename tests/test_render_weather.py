@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import copy
+import re
 from datetime import date
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 from custom_components.eink_dashboard.const import (
@@ -27,6 +29,7 @@ from custom_components.eink_dashboard.render import (
     _compute_metrics,
     render_dashboard,
 )
+from custom_components.eink_dashboard.svg_render import render_widget_svg
 from custom_components.eink_dashboard.widgets.weather import (
     _build_weather_context,
 )
@@ -80,6 +83,22 @@ MOCK_WEATHER_STATE = {
         },
     },
 }
+
+
+def _text_element(svg: str, content: str) -> str:
+    """Return the SVG ``<text>`` element whose content is ``content``.
+
+    Args:
+        svg: Rendered SVG string.
+        content: Exact text content of the element to find.
+
+    Returns:
+        The matching ``<text>…</text>`` element, including its
+        attributes.
+    """
+    match = re.search(r"<text\b[^>]*>" + re.escape(content) + r"</text>", svg)
+    assert match is not None, f"no <text> element containing {content!r}"
+    return match.group(0)
 
 
 class TestRenderWeather:
@@ -446,7 +465,7 @@ class TestRenderWeather:
         assert_has_dark_pixels(img, 400 - m.border, m.radius, 400, 100)
         # Bottom edge: total_h mirrors the renderer formula at s=1.0
         # with forecast.  icon_size=80 dominates temp_h (~44px for
-        # Roboto at 64px) at s=1.0, so max(icon_size, temp_h)=80.
+        # TRMNL at 64px) at s=1.0, so max(icon_size, temp_h)=80.
         s = 1.0
         pad = round(10 * s)
         total_h = (
@@ -1018,6 +1037,101 @@ class TestRenderWeather:
         temp_x_min = ox + m.padding + 80 + 16
         assert_has_dark_pixels(img, temp_x_min, oy + 10, ox + 280, oy + 70)
 
+    # ── Font customization tests ──────────────────────
+
+    @staticmethod
+    def _font_widget(**overrides: object) -> dict[str, object]:
+        """Build a row-1-only weather widget for font assertions."""
+        return {
+            "type": "weather",
+            "entity": "weather.home",
+            "x": 0,
+            "y": 0,
+            "w": 500,
+            "forecast_days": 0,
+            **overrides,
+        }
+
+    def test_weather_default_temp_weight_is_bold(self) -> None:
+        # Without any font override the temperature keeps the bold
+        # weight the template has always rendered.
+        svg = render_widget_svg(self._font_widget(), self._config())
+        assert 'font-weight="bold"' in _text_element(svg, "22°C")
+
+    def test_weather_fonts_temp_weight_regular_unbolds(self) -> None:
+        # fonts.temp.weight="regular" removes the temperature's
+        # default bold weight.
+        svg = render_widget_svg(
+            self._font_widget(fonts={"temp": {"weight": "regular"}}),
+            self._config(),
+        )
+        temp = _text_element(svg, "22°C")
+        assert 'font-weight="400"' in temp
+        assert 'font-weight="bold"' not in temp
+
+    def test_weather_fonts_detail_weight_bold(self) -> None:
+        # fonts.detail.weight="bold" drives the font_sm texts, here
+        # today's hi temperature.
+        svg = render_widget_svg(
+            self._font_widget(fonts={"detail": {"weight": "bold"}}),
+            self._config(),
+        )
+        assert 'font-weight="bold"' in _text_element(svg, "24°")
+
+    def test_weather_fonts_precip_weight_bold(self) -> None:
+        # fonts.precip.weight="bold" drives the font_xs texts, here
+        # today's precipitation.
+        svg = render_widget_svg(
+            self._font_widget(fonts={"precip": {"weight": "bold"}}),
+            self._config(),
+        )
+        assert 'font-weight="bold"' in _text_element(svg, "0mm")
+
+    def test_weather_default_detail_and_precip_are_regular(self) -> None:
+        # Detail and precip default to regular weight; the
+        # temperature stays the only bold text on the card.
+        svg = render_widget_svg(self._font_widget(), self._config())
+        assert svg.count('font-weight="bold"') == 1
+        assert 'font-weight="400"' in _text_element(svg, "24°")
+        assert 'font-weight="400"' in _text_element(svg, "0mm")
+
+    def test_weather_fonts_size_override_ignored(self) -> None:
+        # Weather geometry is coupled to font_size, so the roles
+        # expose weight-only overrides: a size override must leave
+        # the rendered SVG untouched.
+        default = render_widget_svg(self._font_widget(), self._config())
+        overridden = render_widget_svg(
+            self._font_widget(fonts={"temp": {"size": 200}}),
+            self._config(),
+        )
+        assert overridden == default
+
+    def test_weather_font_size_still_scales_geometry(self) -> None:
+        # font_size keeps driving the weather geometry: a larger
+        # font_size renders a visibly taller temperature glyph.
+        # The mock state carries only a temperature, so the measured
+        # band holds the temperature text and nothing else.
+        states = {
+            "weather.home": {
+                "state": "sunny",
+                "attributes": {
+                    "temperature": 22,
+                    "temperature_unit": "°C",
+                },
+            }
+        }
+        cfg = self._config(states=states)
+        base = self._font_widget(card_style="none", h=300)
+        small = render_to_image([{**base, "font_size": 32}], cfg)
+        large = render_to_image([{**base, "font_size": 48}], cfg)
+        bbox_small = content_bbox(small, 200, 0, 500, 300)
+        bbox_large = content_bbox(large, 200, 0, 500, 300)
+        assert bbox_small is not None
+        assert bbox_large is not None
+        assert (bbox_large[3] - bbox_large[1]) > (
+            bbox_small[3] - bbox_small[1]
+        )
+
 
 # ── Custom sensor overrides ─────────────────────────────────────────
 
@@ -1187,3 +1301,86 @@ class TestWeatherForecastLanguage:
         )
         labels = [e["label"] for e in ctx["forecast_entries"]]
         assert labels == ["Sa.", "So.", "Mo."]
+
+
+class TestWeatherPrecipitationProbability:
+    """Providers that report probability but no precipitation amount."""
+
+    _STATES: ClassVar[dict[str, Any]] = {
+        "weather.home": {
+            "state": "cloudy",
+            "attributes": {
+                "temperature": 12,
+                "temperature_unit": "°C",
+                "precipitation_unit": "mm",
+                "forecast": [
+                    {
+                        "datetime": "2026-05-02T12:00:00",
+                        "temperature": 14,
+                        "templow": 8,
+                        "condition": "cloudy",
+                        "precipitation": None,
+                        "precipitation_probability": 30,
+                    },
+                    {
+                        "datetime": "2026-05-03T12:00:00",
+                        "temperature": 15,
+                        "templow": 9,
+                        "condition": "sunny",
+                        "precipitation": None,
+                        "precipitation_probability": 0,
+                    },
+                    {
+                        "datetime": "2026-05-04T12:00:00",
+                        "temperature": 13,
+                        "templow": 7,
+                        "condition": "rainy",
+                        "precipitation": 2.5,
+                        "precipitation_probability": 80,
+                    },
+                ],
+            },
+        },
+    }
+
+    def _svg(self, states: dict[str, Any] | None = None) -> str:
+        widget = {
+            "type": "weather",
+            "entity": "weather.home",
+            "x": 0,
+            "y": 0,
+            "forecast_days": 3,
+        }
+        config = make_config(
+            {
+                "width": 600,
+                "height": 400,
+                "states": states or self._STATES,
+            }
+        )
+        return render_widget_svg(widget, config)
+
+    def test_probability_shown_when_amount_missing(self) -> None:
+        _text_element(self._svg(), "30%")
+
+    def test_zero_probability_left_out(self) -> None:
+        assert ">0%<" not in self._svg()
+
+    def test_amount_preferred_over_probability(self) -> None:
+        svg = self._svg()
+        _text_element(svg, "2.5mm")
+        assert ">80%<" not in svg
+
+    def test_invalid_amount_never_shown_in_today_row(self) -> None:
+        # Today's row shows a zero amount, but a negative or
+        # non-numeric amount from a provider glitch must not get
+        # through with it.
+        for bad in (-0.5, "n/a"):
+            state = copy.deepcopy(self._STATES)
+            state["weather.home"]["attributes"]["forecast"][0][
+                "precipitation"
+            ] = bad
+            svg = self._svg(state)
+            # Only the third day's 2.5mm remains.
+            amounts = re.findall(r">[^<]*mm</text>", svg)
+            assert amounts == [">2.5mm</text>"], (bad, amounts)

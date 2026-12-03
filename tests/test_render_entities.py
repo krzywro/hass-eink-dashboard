@@ -17,10 +17,16 @@ from __future__ import annotations
 import re
 from typing import ClassVar
 
+import pytest
+
 from custom_components.eink_dashboard.const import (
     COLOR_GRAY,
     COLOR_LIGHT_GRAY,
     DEFAULT_ROW_H,
+)
+from custom_components.eink_dashboard.fonts import (
+    pixel_font_size,
+    pixel_fonts_context,
 )
 from custom_components.eink_dashboard.render import (
     _compute_metrics,
@@ -38,6 +44,7 @@ from tests.helpers import (
     assert_has_gray_pixels,
     assert_scales_proportionally,
     assert_vertically_centered,
+    content_bbox,
     make_config,
     pixel,
     render_to_image,
@@ -573,6 +580,40 @@ class TestRenderEntities:
         assert img_base.tobytes() != img_override.tobytes(), (
             "name override should change rendered text"
         )
+        ctx = _build_entities_context(override_widget, self._config())
+        assert ctx["rows"][0]["primary"] == "Kitchen Sensor"
+
+    @pytest.mark.parametrize("blank", ["", "  "])
+    def test_entities_blank_name_uses_friendly_name(self, blank: str) -> None:
+        # An empty or whitespace display name keeps the friendly name.
+        widget = {
+            "type": "entities",
+            "entities": [
+                {"entity": "sensor.temperature", "name": blank},
+            ],
+        }
+        ctx = _build_entities_context(widget, self._config())
+        assert ctx["rows"][0]["primary"] == "Living Room"
+
+    def test_entities_ignores_widget_level_name_and_icon(self) -> None:
+        # Stray widget-level ``name``/``icon`` keys in stored JSON must
+        # not override the per-row entity defaults.
+        base_widget = {
+            "type": "entities",
+            "x": 0,
+            "y": 0,
+            "w": 400,
+            "h": 56,
+            "entities": ["sensor.temperature"],
+        }
+        stray_widget = {
+            **base_widget,
+            "name": "Kitchen Sensor",
+            "icon": "mdi:lightbulb",
+        }
+        img_base = render_to_image([base_widget], self._config())
+        img_stray = render_to_image([stray_widget], self._config())
+        assert img_base.tobytes() == img_stray.tobytes()
 
     def test_entities_value_right_aligned(self) -> None:
         # The state value is rendered near the right edge of the row.
@@ -684,9 +725,9 @@ class TestRenderEntities:
     def test_entities_value_font_larger_than_name(self) -> None:
         # The state value is the element users scan for at a
         # glance, so it must render in a larger font than the
-        # entity name.  Compare SVG font sizes: at the capped
-        # 56 px row the name's descenders make rendered glyph
-        # boxes equally tall.
+        # entity name.  Compare SVG font sizes, which are snapped
+        # to the TRMNL pixel grid: at the capped 56 px row the
+        # name's descenders make rendered glyph boxes equally tall.
         m = _compute_metrics(DEFAULT_ROW_H)
         widget = {
             "type": "entities",
@@ -700,27 +741,16 @@ class TestRenderEntities:
         sizes = {
             int(sz) for sz in re.findall(r'<text[^>]*font-size="(\d+)"', svg)
         }
-        assert m.font_primary in sizes
-        assert m.font_secondary in sizes
-        assert m.font_primary > m.font_secondary
-
-    def test_entities_bold_value_renders_bold_weight(self) -> None:
-        # bold_value=True renders each row's right-aligned state
-        # value with a bold font-weight attribute in the SVG.
-        widget = {
-            "type": "entities",
-            "x": 0,
-            "y": 0,
-            "w": 400,
-            "h": DEFAULT_ROW_H,
-            "entities": ["sensor.temperature"],
-            "bold_value": True,
-        }
-        svg = render_widget_svg(widget, self._config())
-        assert 'font-weight="bold"' in svg
+        # Sizes are snapped to the TRMNL pixel grid (default on).
+        with pixel_fonts_context(True):
+            primary = pixel_font_size(m.font_primary)
+            secondary = pixel_font_size(m.font_secondary)
+        assert primary in sizes
+        assert secondary in sizes
+        assert primary > secondary
 
     def test_entities_default_value_not_bold(self) -> None:
-        # Without bold_value, the row value has no bold
+        # By default, the row value has no bold
         # font-weight attribute.
         widget = {
             "type": "entities",
@@ -1011,4 +1041,74 @@ class TestRenderEntities:
             bar_w + 2 * metrics.padding,
             DEFAULT_ROW_H,
             threshold=200,
+        )
+
+    # ── Font customization tests ──────────────────────
+
+    def test_entities_value_font_size_override(self) -> None:
+        # fonts.value.size enlarges the right-aligned state value
+        # glyphs relative to the widget's derived default size.
+        widget = {
+            "type": "entities",
+            "x": 0,
+            "y": 0,
+            "w": 400,
+            "h": 56,
+            "entities": ["binary_sensor.front_door"],
+        }
+        default = render_to_image([widget], self._config())
+        bigger = render_to_image(
+            [{**widget, "fonts": {"value": {"size": 40}}}],
+            self._config(),
+        )
+        # Only the right-aligned value lives in the right strip; the
+        # name and icon sit far to the left of it.
+        bbox_default = content_bbox(default, 300, 0, 398, 56)
+        bbox_bigger = content_bbox(bigger, 300, 0, 398, 56)
+        assert bbox_default is not None
+        assert bbox_bigger is not None
+        assert (bbox_bigger[3] - bbox_bigger[1]) > (
+            bbox_default[3] - bbox_default[1]
+        )
+
+    def test_entities_fonts_value_weight_bold(self) -> None:
+        # fonts.value.weight="bold" renders the row value in bold.
+        widget = {
+            "type": "entities",
+            "x": 0,
+            "y": 0,
+            "w": 400,
+            "h": 80,
+            "entities": ["sensor.temperature"],
+            "fonts": {"value": {"weight": "bold"}},
+        }
+        svg = render_widget_svg(widget, self._config())
+        assert 'font-weight="bold"' in svg
+
+    def test_entities_section_font_size_override(self) -> None:
+        # fonts.section.size enlarges the standalone section-row label
+        # glyphs relative to the derived default size.
+        widget = {
+            "type": "entities",
+            "x": 0,
+            "y": 0,
+            "w": 400,
+            "entities": [
+                {"type": "section", "label": "Climate"},
+                "sensor.temperature",
+            ],
+        }
+        default = render_to_image([widget], self._config())
+        bigger = render_to_image(
+            [{**widget, "fonts": {"section": {"size": 40}}}],
+            self._config(),
+        )
+        # The section row occupies the top band (section_h ≈ 34 px);
+        # only its gray label renders there.
+        bbox_default = content_bbox(default, 0, 0, 300, 34)
+        bbox_bigger = content_bbox(bigger, 0, 0, 300, 34)
+        assert bbox_default is not None
+        assert bbox_bigger is not None
+        assert (bbox_bigger[3] - bbox_bigger[1]) > (
+            bbox_default[3] - bbox_default[1]
         )

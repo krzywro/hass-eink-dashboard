@@ -15,19 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including local-hour alignment through daylight-saving changes.
   The **Show hourly grid** switch (`show_hour_grid`, enabled by default)
   controls its visibility in the widget editor.
-
-### Changed
-
-- Meteogram temperature curve is solid black for stronger e-ink contrast.
-- Meteogram cloud coverage uses a lighter tint. Four-level displays
-  retain visible clouds without requiring output dithering.
-- Precipitation amounts sit inside the bottom of their meteogram bars,
-  with a small inset. Labels that cannot fit inside a bar are omitted.
-
-## [0.9.0] - 2026-10-23
-
-### Added
-
 - **QR Code widget**: scannable codes generated locally from text,
   an entity state, or an entity attribute, with an optional title
   and selectable error correction. Invalid content or insufficient
@@ -41,27 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `show_icon: false` to hide the icon or `show_state: false` to
   display only the icon; legacy per-badge `icon` overrides are
   ignored in favor of Home Assistant's entity icon settings.
-- **`decimals`** override for the Entity, Tile, Entities, Sensor,
-  and Graph widgets to select an exact number of decimal places.
-- **List layout options** for Calendar, Entities, and Waste
-  Schedule: `row_height` caps row height, `hide_icon` removes the
-  icon column, and `divider_width` sets the separator thickness
-  (`0` hides separators). Default row height scales with the
-  display's pixel density, configurable for custom displays.
-- Custom display width and height can now be edited directly in
-  Device settings alongside pixel density.
 - Meteogram temperatures below the curve, plus wind direction arrows
   and speed with units below the hours. Both can be disabled in the
   widget editor; arrowheads point downwind.
 
 ### Changed
 
+- Meteogram temperature curve is solid black for stronger e-ink contrast.
+- Meteogram cloud coverage uses a lighter tint. Four-level displays
+  retain visible clouds without requiring output dithering.
+- Precipitation amounts sit inside the bottom of their meteogram bars,
+  with a small inset. Labels that cannot fit inside a bar are omitted.
 - Meteogram annotation columns now share a timestamp-based cadence,
   automatically spaced to fit the widget and selected forecast window.
-- Numeric widgets now respect Home Assistant's configured or
-  suggested sensor display precision unless overridden by the
-  widget. Humidity defaults to zero decimal places when neither
-  setting specifies a precision.
 - List rows no longer stretch to fill tall widgets; unused space
   stays below the list and card frames wrap the rows. Dividers
   default to one pixel on all displays, including two-level panels.
@@ -74,6 +53,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reordering widgets no longer lets the drag event reach the
   surrounding Lovelace Sections dashboard, preventing corrupted
   card layouts and subsequent dashboard rendering errors (#105).
+
+## [0.9.0] - 2026-10-29
+
+### Added
+
+- **Font overrides**: every text widget lets you set the size and
+  weight (regular, medium, bold) of its text parts in the widget
+  editor.
+- **Sharp text on low-resolution displays**: TRMNL displays now use a
+  bundled pixel font. Larger text falls back to Inter. See the new
+  guide for sharp text on low-resolution displays.
+- **"Black text"** and **"Black dividers"** display options.
+- **Dither options "None" and "Black and white"**.
+- **Custom display resolution** can now be edited in Device settings.
+- **Decimal precision**: values follow the precision configured in
+  Home Assistant, with an explicit override.
+- **List widgets**: row height, hide icon, and divider width options.
+- **Graph widget**: configurable axis ticks, tick marks, grid lines,
+  and units.
+- **Meteogram widget**: day label format and line appearance options.
+
+### Changed
+
+- The `bold_value` option is replaced by font overrides. Existing
+  configs are migrated automatically.
+- The fallback font for large text on TRMNL displays is now Inter.
+
+### Fixed
+
+- Graph and Meteogram times now use Home Assistant's time zone.
+- Graph legend and extrema no longer overlap the x-axis labels, and
+  Meteogram grid labels no longer overdraw the plot.
+- Meteogram temperature curve is drawn black on 2-level displays.
+- Long text in list rows is truncated instead of overlapping the
+  value.
+- Calendar events are sorted by start time.
+- Saving a dashboard layout with certain widget options no longer
+  fails.
+- Card and editor updates are loaded after an upgrade without a
+  manual cache refresh.
+- The widget list in the card editor is no longer clipped.
 
 ## [0.8.0] - 2026-09-30
 

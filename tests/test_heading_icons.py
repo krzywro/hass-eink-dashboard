@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers import entity_registry as er
@@ -25,6 +25,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.eink_dashboard import _build_display_config
 from custom_components.eink_dashboard.const import DOMAIN
+from custom_components.eink_dashboard.data import EinkDashboardRuntimeData
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -42,11 +43,11 @@ async def _config(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
     """
     entry = MockConfigEntry(domain=DOMAIN)
     entry.add_to_hass(hass)
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
-        "entry": entry,
-        "widgets": [{"type": "heading", "badges": [entity_id]}],
-    }
-    return await _build_display_config(hass, entry.entry_id)
+    entry.runtime_data = EinkDashboardRuntimeData(
+        store=MagicMock(),
+        widgets=[{"type": "heading", "badges": [entity_id]}],
+    )
+    return await _build_display_config(hass, entry)
 
 
 @pytest.mark.parametrize(

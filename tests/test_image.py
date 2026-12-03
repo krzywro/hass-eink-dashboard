@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import io
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,7 @@ from custom_components.eink_dashboard.const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
 )
+from custom_components.eink_dashboard.data import EinkDashboardRuntimeData
 from custom_components.eink_dashboard.image import (
     PUSH_MAX_IMAGE_BYTES,
     EinkDashboardImage,
@@ -87,8 +89,8 @@ def make_entity(
     """Build an EinkDashboardImage backed by a registered config entry.
 
     Returns a factory that creates a MockConfigEntry (registered via
-    add_to_hass), seeds hass.data[DOMAIN][entry.entry_id], and
-    constructs an EinkDashboardImage with async_write_ha_state mocked.
+    add_to_hass), seeds entry.runtime_data, and constructs an
+    EinkDashboardImage with async_write_ha_state mocked.
     """
 
     def _make(
@@ -96,7 +98,9 @@ def make_entity(
     ) -> tuple[EinkDashboardImage, MockConfigEntry]:
         entry = _make_entry(options)
         entry.add_to_hass(hass)
-        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {}
+        entry.runtime_data = EinkDashboardRuntimeData(
+            store=MagicMock(), widgets=[]
+        )
         entity = EinkDashboardImage(hass, entry)
         entity.async_write_ha_state = MagicMock()
         return entity, entry
@@ -468,6 +472,72 @@ class TestEinkDashboardImage:
             await entity._async_fetch_calendar_events(states)
 
         assert "events" not in states["calendar.home"]["attributes"]
+
+    async def test_fetch_forecasts_skips_entity_lists(
+        self, make_entity: Callable[..., Any]
+    ) -> None:
+        # A week calendar widget stores its entity as a list, which
+        # must not crash the forecast scan with an unhashable type.
+        entity, _entry = make_entity()
+        entity.set_widgets(
+            [
+                {
+                    "type": "week_calendar",
+                    "entity": ["calendar.home", "calendar.work"],
+                }
+            ]
+        )
+
+        states = {"calendar.home": {"state": "off", "attributes": {}}}
+        await entity._async_fetch_forecasts(states)
+
+        assert "forecast" not in states["calendar.home"]["attributes"]
+
+    async def test_fetch_week_calendar_events(
+        self, make_entity: Callable[..., Any]
+    ) -> None:
+        # A week calendar widget stores sorted events under
+        # "week_events", leaving the upcoming-events "events" key to
+        # regular calendar widgets, and requests a window spanning
+        # every possible week start (six days back, seven ahead).
+        backend_order = [
+            {
+                "start": "2026-10-21T10:00:00+02:00",
+                "end": "2026-10-21T11:00:00+02:00",
+                "summary": "Later",
+            },
+            {
+                "start": "2026-10-19T10:00:00+02:00",
+                "end": "2026-10-19T11:00:00+02:00",
+                "summary": "Earlier",
+            },
+        ]
+        entity, _entry = make_entity()
+        entity.set_widgets(
+            [{"type": "week_calendar", "entity": "calendar.home"}]
+        )
+
+        states = {"calendar.home": {"state": "off", "attributes": {}}}
+        mock_call = AsyncMock(
+            return_value={"calendar.home": {"events": backend_order}},
+        )
+        with patch("homeassistant.core.ServiceRegistry.async_call", mock_call):
+            await entity._async_fetch_week_calendar_events(states)
+
+        attrs = states["calendar.home"]["attributes"]
+        assert [e["summary"] for e in attrs["week_events"]] == [
+            "Earlier",
+            "Later",
+        ]
+        assert "events" not in attrs
+        data = mock_call.call_args.args[2]
+        start = dt.datetime.fromisoformat(data["start_date_time"])
+        end = dt.datetime.fromisoformat(data["end_date_time"])
+        # Compare local dates: across a DST change the aware
+        # difference is 13 days plus or minus an hour.
+        assert end.date() - start.date() == dt.timedelta(days=13)
+        assert start.time() == dt.time.min
+        assert end.time() == dt.time.min
 
     async def test_fetch_hourly_forecasts_for_meteogram(
         self, make_entity: Callable[..., Any]
@@ -851,7 +921,9 @@ class TestImagePlatformSetup:
         entry = _make_entry()
         entry.add_to_hass(hass)
         widgets = [{"type": "separator", "y": 50}]
-        hass.data[DOMAIN] = {entry.entry_id: {"widgets": widgets}}
+        entry.runtime_data = EinkDashboardRuntimeData(
+            store=MagicMock(), widgets=widgets
+        )
 
         async_add_entities = MagicMock()
         await async_setup_entry(hass, entry, async_add_entities)
@@ -860,7 +932,7 @@ class TestImagePlatformSetup:
         entities = async_add_entities.call_args[0][0]
         assert len(entities) == 1
         assert isinstance(entities[0], EinkDashboardImage)
-        assert hass.data[DOMAIN][entry.entry_id]["entity"] is entities[0]
+        assert entry.runtime_data.entity is entities[0]
         assert entities[0]._widgets == widgets
 
 

@@ -10,7 +10,8 @@ import segno
 from ._helpers import _color_context, _title_layout, _widget_dim
 
 if TYPE_CHECKING:
-    from ..const import DisplayConfig, Widget
+    from ..const import DisplayConfig
+    from ..widget_config import QrCodeWidget
 
 # A standard QR requires four clear modules on every side.
 _QUIET_ZONE = 4
@@ -21,7 +22,9 @@ _MIN_MODULE_PIXELS = 3
 _MAX_CONTENT_LENGTH = 7089
 
 
-def _qr_content(widget: Widget, config: DisplayConfig) -> tuple[str, str]:
+def _qr_content(
+    widget: QrCodeWidget, config: DisplayConfig
+) -> tuple[str, str]:
     """Resolve payload data without locale formatting or whitespace changes.
 
     Args:
@@ -62,7 +65,7 @@ def _qr_content(widget: Widget, config: DisplayConfig) -> tuple[str, str]:
 
 
 def _build_qr_code_context(
-    widget: Widget,
+    widget: QrCodeWidget,
     config: DisplayConfig,
 ) -> dict[str, object]:
     """Build integer-aligned QR paths or a recoverable error placeholder.

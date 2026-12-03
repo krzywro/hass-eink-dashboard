@@ -1,4 +1,4 @@
-{%- from "_macros.svg.j2" import widget_title -%}
+{%- from "_macros.svg.j2" import widget_title with context -%}
 <svg xmlns="http://www.w3.org/2000/svg"
      width="{{ w }}" height="{{ h }}">
 <rect width="{{ w }}" height="{{ h }}" fill="{{ hex_white }}"/>
@@ -10,8 +10,9 @@
 <desc>{{ error }}</desc>
 {%- for line in error_lines -%}
 <text x="{{ text_x }}" y="{{ line.y }}" text-anchor="middle"
-      dominant-baseline="central" font-family="Roboto"
-      font-size="{{ font }}" fill="{{ hex_black }}">{{ line.text }}</text>
+      dominant-baseline="central"
+      font-family="{{ font | font_family(font_family_name) }}"
+      font-size="{{ font | font_px }}" fill="{{ hex_black }}">{{ line.text }}</text>
 {%- endfor -%}
 {%- endif -%}
 </svg>

@@ -26,6 +26,9 @@ from custom_components.eink_dashboard.render import (
     render_dashboard,
 )
 from custom_components.eink_dashboard.svg_render import render_widget_svg
+from custom_components.eink_dashboard.widgets.device_battery import (
+    _build_device_battery_context,
+)
 from tests.helpers import (
     assert_all_white,
     assert_card_border,
@@ -33,6 +36,7 @@ from tests.helpers import (
     assert_has_gray_pixels,
     assert_scales_proportionally,
     assert_vertically_centered,
+    content_bbox,
     make_config,
     pixel,
     render_to_image,
@@ -71,20 +75,8 @@ class TestRenderDeviceBattery:
         img = render_to_image(widgets, self._config())
         assert_has_dark_pixels(img, PADDING + 38, 29, PADDING + 80, 47)
 
-    def test_icon_bold_value_renders_bold_weight(self) -> None:
-        # bold_value=True renders the percentage label in icon
-        # layout with a bold font-weight attribute.
-        widget = {
-            "type": "device_battery",
-            "x": PADDING,
-            "y": 20,
-            "bold_value": True,
-        }
-        svg = render_widget_svg(widget, self._config())
-        assert 'font-weight="bold"' in svg
-
     def test_icon_default_value_not_bold(self) -> None:
-        # Without bold_value, the percentage label has no bold
+        # By default, the percentage label has no bold
         # font-weight attribute.
         widget = {"type": "device_battery", "x": PADDING, "y": 20}
         svg = render_widget_svg(widget, self._config())
@@ -119,6 +111,32 @@ class TestRenderDeviceBattery:
             img, PADDING + 8, 30, PADDING + 9, 44, threshold=200
         )
 
+    def test_icon_outline_is_pixel_aligned(self) -> None:
+        # Verify the 1px outline covers one whole pixel per edge in
+        # solid gray instead of blurring at half strength across two,
+        # which fades out on e-ink displays (issue #153).
+        widget = {"type": "device_battery", "x": PADDING, "y": 20}
+        config = self._config(device_battery_level=0)
+        img = render_to_image([widget], config)
+        context = _build_device_battery_context(widget, config)
+        left = PADDING + context["body_x"]
+        top = 20 + context["icon_y"]
+        right = left + context["body_w"] - 1
+        bottom = top + context["body_h"] - 1
+        mid_x = (left + right) // 2
+        mid_y = (top + bottom) // 2
+
+        assert pixel(img, left, mid_y) == COLOR_GRAY
+        assert pixel(img, right, mid_y) == COLOR_GRAY
+        assert pixel(img, mid_x, top) == COLOR_GRAY
+        assert pixel(img, mid_x, bottom) == COLOR_GRAY
+        # Outside each edge stays white; right of the body is the gap
+        # before the nub.
+        assert pixel(img, left - 1, mid_y) == 255
+        assert pixel(img, right + 1, mid_y) == 255
+        assert pixel(img, mid_x, top - 1) == 255
+        assert pixel(img, mid_x, bottom + 1) == 255
+
     def test_icon_vertically_centers_with_text(self) -> None:
         # Verify the battery icon is vertically centred against
         # the text label.
@@ -134,15 +152,30 @@ class TestRenderDeviceBattery:
         )
 
     def test_icon_zero_percent(self) -> None:
-        # Verify 0% shows outline only, no fill.
+        # Verify the actual battery body interior is white at zero percent.
         widgets = [{"type": "device_battery", "x": PADDING, "y": 20}]
-        img = render_to_image(widgets, self._config(device_battery_level=0))
+        config = self._config(device_battery_level=0)
+        img = render_to_image(widgets, config)
         # Outline is present (gray, threshold=200); body_x=lpad=8
         assert_has_dark_pixels(
             img, PADDING + 8, 30, PADDING + 42, 44, threshold=200
         )
-        # Interior should be white (no fill bar)
-        assert_all_white(img, PADDING + 10, 32, PADDING + 36, 42)
+        context = _build_device_battery_context(widgets[0], config)
+        body_x = context["body_x"]
+        body_y = context["icon_y"]
+        body_w = context["body_w"]
+        body_h = context["body_h"]
+        assert all(
+            isinstance(value, int)
+            for value in (body_x, body_y, body_w, body_h)
+        )
+        assert_all_white(
+            img,
+            body_x + 2,
+            body_y + 2,
+            body_x + body_w - 2,
+            body_y + body_h - 2,
+        )
 
     def test_icon_100_percent(self) -> None:
         # Verify 100% fills the entire battery body interior.
@@ -311,23 +344,8 @@ class TestRenderDeviceBattery:
         # Text should appear in the right portion of the chip
         assert_has_dark_pixels(img, PADDING + 60, 14, PADDING + 150, 46)
 
-    def test_chip_bold_value_renders_bold_weight(self) -> None:
-        # bold_value=True renders the percentage label in chip
-        # layout with a bold font-weight attribute.
-        widget = {
-            "type": "device_battery",
-            "x": PADDING,
-            "y": 10,
-            "w": 200,
-            "h": 40,
-            "layout": "chip",
-            "bold_value": True,
-        }
-        svg = render_widget_svg(widget, self._config())
-        assert 'font-weight="bold"' in svg
-
     def test_chip_default_value_not_bold(self) -> None:
-        # Without bold_value, the chip percentage label has no bold
+        # By default, the chip percentage label has no bold
         # font-weight attribute.
         widget = {
             "type": "device_battery",
@@ -568,3 +586,107 @@ class TestRenderDeviceBattery:
         assert_all_white(img, 0, 0, m.padding - 1, 40)
         # Content must exist after the soft padding.
         assert_has_dark_pixels(img, m.padding, 0, 200, 40, threshold=200)
+
+    # ── Font customization tests ──────────────────────
+
+    def test_icon_label_font_size_override(self) -> None:
+        # fonts.label.size enlarges the percentage label glyphs in
+        # icon layout relative to the widget's derived default size.
+        base = {"type": "device_battery", "x": PADDING, "y": 20}
+        # The label column starts right of the battery icon
+        # (x + body_w + nub_gap + nub_w + gap = x + 46) and the
+        # region spans the full canvas so the enlarged glyphs are
+        # not clipped by the widget's own 40px box.
+        region = (PADDING + 46, 0, 200, 100)
+        default = render_to_image([base], self._config())
+        bigger = render_to_image(
+            [{**base, "fonts": {"label": {"size": 48}}}],
+            self._config(),
+        )
+        bbox_default = content_bbox(default, *region)
+        bbox_bigger = content_bbox(bigger, *region)
+        assert bbox_default is not None
+        assert bbox_bigger is not None
+        assert (bbox_bigger[3] - bbox_bigger[1]) > (
+            bbox_default[3] - bbox_default[1]
+        )
+
+    def test_chip_label_font_size_override(self) -> None:
+        # fonts.label.size enlarges the chip layout's percentage
+        # label, which derives its own default size from h.
+        base = {
+            "type": "device_battery",
+            "x": PADDING,
+            "y": 10,
+            "w": 200,
+            "h": 40,
+            "layout": "chip",
+        }
+        # The chip is a pill (radius = h/2), so its border arcs curve
+        # into the right end of the label column.  Measure between
+        # the arcs — x from the label's left edge to just before the
+        # right cap (chip_x + chip_w - radius) — and inside the top
+        # and bottom border strokes, so only glyph ink is measured.
+        region = (PADDING + 68, 13, PADDING + 87, 47)
+        default = render_to_image([base], self._config())
+        bigger = render_to_image(
+            [{**base, "fonts": {"label": {"size": 36}}}],
+            self._config(),
+        )
+        bbox_default = content_bbox(default, *region)
+        bbox_bigger = content_bbox(bigger, *region)
+        assert bbox_default is not None
+        assert bbox_bigger is not None
+        assert (bbox_bigger[3] - bbox_bigger[1]) > (
+            bbox_default[3] - bbox_default[1]
+        )
+
+    def test_icon_fonts_label_weight_bold(self) -> None:
+        # fonts.label.weight="bold" renders the icon layout's label
+        # in bold.
+        widget = {
+            "type": "device_battery",
+            "x": PADDING,
+            "y": 20,
+            "fonts": {"label": {"weight": "bold"}},
+        }
+        svg = render_widget_svg(widget, self._config())
+        assert 'font-weight="bold"' in svg
+
+    def test_chip_fonts_label_weight_bold(self) -> None:
+        # fonts.label.weight="bold" renders the chip layout's label
+        # in bold.
+        widget = {
+            "type": "device_battery",
+            "x": PADDING,
+            "y": 10,
+            "w": 200,
+            "h": 40,
+            "layout": "chip",
+            "fonts": {"label": {"weight": "bold"}},
+        }
+        svg = render_widget_svg(widget, self._config())
+        assert 'font-weight="bold"' in svg
+
+    def test_icon_default_label_weight_is_regular(self) -> None:
+        # Without overrides the label keeps the regular weight the
+        # template has always rendered (an explicit 400 rasterises
+        # like the omitted attribute it replaced).
+        widget = {"type": "device_battery", "x": PADDING, "y": 20}
+        svg = render_widget_svg(widget, self._config())
+        assert 'font-weight="400"' in svg
+
+    def test_icon_font_scale_enlarges_label(self) -> None:
+        # A display-level font_scale multiplies the derived label
+        # size without any per-widget override.
+        base = {"type": "device_battery", "x": PADDING, "y": 20}
+        region = (PADDING + 46, 0, 200, 100)
+        default = render_to_image([base], self._config())
+        scaled = render_to_image([base], self._config(font_scale=2.0))
+        bbox_default = content_bbox(default, *region)
+        bbox_scaled = content_bbox(scaled, *region)
+        assert bbox_default is not None
+        assert bbox_scaled is not None
+        assert (bbox_scaled[3] - bbox_scaled[1]) > (
+            bbox_default[3] - bbox_default[1]
+        )
